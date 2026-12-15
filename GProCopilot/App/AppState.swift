@@ -22,8 +22,11 @@ final class AppState: ObservableObject {
     let brightness: BrightnessSyncCoordinator
     let input: InputCoordinator
     let hdrDimming: HDRDimmingCoordinator
+    private let loginItemService: LoginItemService
 
     // MARK: - 响应式状态
+
+    @Published private(set) var autostartStatus: LoginItemStatus = .notRegistered
 
     @Published private(set) var snapshot: MonitorSnapshot = .empty
     /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
@@ -91,10 +94,12 @@ final class AppState: ObservableObject {
          hdrRenegotiationDelay: Duration = .seconds(2),
          hdrScreenChangeSettleDelay: Duration = .milliseconds(1200),
          logger: AppLogger = .shared,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init,
+         loginItemService: LoginItemService? = nil) {
         self.now = now
         self.logger = logger
         self.defaults = defaults
+        self.loginItemService = loginItemService ?? LoginItemService(defaults: defaults, logger: logger)
         self.synchronizeVRRSwitches = defaults.bool(forKey: AppPreferenceKey.synchronizeVRRSwitches)
         self.deviceStateStore = DeviceControlStateStore(defaults: defaults)
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
@@ -1147,17 +1152,35 @@ final class AppState: ObservableObject {
 
     // MARK: - 系统工具与日志
 
+    var isAutostartEnabled: Bool { autostartStatus == .enabled }
+
+    func refreshAutostartStatus() {
+        autostartStatus = loginItemService.status
+    }
+
+    func reconcileAutostartOnLaunch() {
+        autostartStatus = loginItemService.reconcileOnLaunch()
+    }
+
     func setAutostart(_ enabled: Bool) {
-        switch LoginItemService.setEnabled(enabled) {
+        let status = loginItemService.setEnabled(enabled)
+        autostartStatus = status
+        switch status {
         case .enabled:
             log("登录自启已开启")
         case .requiresApproval:
             log("登录自启需在系统设置中批准")
-        case .disabled:
-            log("登录自启已关闭")
+        case .notRegistered:
+            log(enabled ? "登录自启未注册" : "登录自启已关闭")
+        case .notFound:
+            logger.log(.warn, module: "App", "登录自启项未找到")
         case .failed(let message):
             logger.log(.warn, module: "App", "登录自启设置失败：\(message)")
         }
+    }
+
+    func openLoginItemsSettings() {
+        loginItemService.openLoginItemsSettings()
     }
 
     func log(_ message: String) { logger.log(.info, module: "App", message) }

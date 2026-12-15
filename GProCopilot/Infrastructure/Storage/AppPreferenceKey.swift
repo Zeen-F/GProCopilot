@@ -27,4 +27,7 @@ enum AppPreferenceKey {
     static let appearance = "gpro.ui.appearance"
     static let windowFrame = "gpro.ui.windowFrame"
     static let windowCloseBehavior = "gpro.ui.closeBehavior"
+
+    // MARK: - 登录自启
+    static let autostartDesired = "gpro.autostart.desired"
 }

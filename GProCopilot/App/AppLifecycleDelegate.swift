@@ -182,6 +182,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     private(set) var appState: AppState?
     private let environment: AppLifecycleEnvironment
     private var didFinishLaunching = false
+    private var launchTasksScheduled = false
     private var capturedLaunchMode: AppLaunchMode?
 
     override init() {
@@ -226,6 +227,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         guard let state = appState else { return }
         environment.installStatusBar(state, environment.mainWindowPresenter, state.logger)
         presentLaunchUI(for: capturedLaunchMode ?? environment.resolveLaunchMode(), state: state)
+        scheduleLaunchTasksIfReady()
     }
 
     func openSettings() {
@@ -245,6 +247,15 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
             state.logger.log(.info, module: "App", "手动启动，打开主窗口")
             environment.mainWindowPresenter.showMainWindow()
         }
+    }
+
+    /// 在启动完成后做一次登录项静默对账。
+    /// 单元测试宿主进程不得触碰本机登录项或发起真实网络请求。
+    private func scheduleLaunchTasksIfReady() {
+        guard didFinishLaunching, let state = appState, !launchTasksScheduled else { return }
+        guard !(environment.blocksInTestHost && Self.isRunningTests) else { return }
+        launchTasksScheduled = true
+        state.reconcileAutostartOnLaunch()
     }
 
     private static var isRunningTests: Bool {

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// 连接、外观启动与快捷键设置，窄窗口采用单列布局。
@@ -6,7 +7,6 @@ struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @AppStorage(AppPreferenceKey.appearance) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(AppPreferenceKey.windowCloseBehavior) private var closeBehaviorRaw = WindowCloseBehavior.closeWindow.rawValue
-    @State private var autostart = LoginItemService.isEnabled
 
     var body: some View {
         PageScrollView {
@@ -24,6 +24,10 @@ struct SettingsView: View {
                     KeyboardShortcutsCard()
                 }
             }
+        }
+        .onAppear { state.refreshAutostartStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            state.refreshAutostartStatus()
         }
     }
 
@@ -66,11 +70,25 @@ struct SettingsView: View {
                     title: "登录时自动启动",
                     subtitle: "登录后自动启动 GPro Copilot",
                     systemImage: "arrow.clockwise.circle",
-                    isOn: Binding(get: { autostart }, set: { value in
-                        state.setAutostart(value)
-                        autostart = LoginItemService.isEnabled
-                    })
+                    isOn: Binding(get: { state.isAutostartEnabled },
+                                  set: { value in state.setAutostart(value) })
                 )
+
+                if case .requiresApproval = state.autostartStatus {
+                    StatusBanner(
+                        title: "需要在系统设置中允许 GPro Copilot 登录时打开",
+                        message: "请在“系统设置 → 通用 → 登录项与扩展”中允许 GPro Copilot。",
+                        level: .warning,
+                        actionTitle: "打开系统设置",
+                        action: { state.openLoginItemsSettings() }
+                    )
+                } else if case .failed(let message) = state.autostartStatus {
+                    StatusBanner(
+                        title: "登录时自动启动设置失败",
+                        message: message,
+                        level: .error
+                    )
+                }
 
                 ControlToggle(
                     title: "连接时恢复上次亮度与音量",

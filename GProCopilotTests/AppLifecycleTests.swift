@@ -21,6 +21,56 @@ private final class LaunchTestPresenter: MainWindowPresenting {
     }
 }
 
+
+private final class LaunchTestLoginBackend: LoginItemBackend {
+    var status: LoginItemStatus
+    var statusAfterRegister: LoginItemStatus?
+    private(set) var registerCalls = 0
+    private(set) var unregisterCalls = 0
+    private(set) var openSettingsCalls = 0
+
+    init(status: LoginItemStatus) {
+        self.status = status
+    }
+
+    func register() throws {
+        registerCalls += 1
+        if let statusAfterRegister {
+            status = statusAfterRegister
+        }
+    }
+
+    func unregister() throws {
+        unregisterCalls += 1
+        status = .notRegistered
+    }
+
+    func openSystemSettingsLoginItems() {
+        openSettingsCalls += 1
+    }
+}
+
+private final class LaunchTestDelegateBackend: LoginItemBackend {
+    var status: LoginItemStatus = .notRegistered
+    private(set) var registerCalls = 0
+    private(set) var unregisterCalls = 0
+    private(set) var openSettingsCalls = 0
+
+    func register() throws {
+        registerCalls += 1
+        status = .enabled
+    }
+
+    func unregister() throws {
+        unregisterCalls += 1
+        status = .notRegistered
+    }
+
+    func openSystemSettingsLoginItems() {
+        openSettingsCalls += 1
+    }
+}
+
 @MainActor
 final class AppLifecycleTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
@@ -37,8 +87,16 @@ final class AppLifecycleTests: XCTestCase {
         return (AppLogger(directory: directory), directory)
     }
 
-    private func makeState(defaults: UserDefaults, logger: AppLogger) -> AppState {
-        AppState(session: RecordingMonitorSession(), defaults: defaults, logger: logger)
+    private func makeState(defaults: UserDefaults,
+                           logger: AppLogger,
+                           loginBackend: LaunchTestLoginBackend) -> AppState {
+        let loginService = LoginItemService(backend: loginBackend,
+                                            defaults: defaults,
+                                            logger: logger)
+        return AppState(session: RecordingMonitorSession(),
+                        defaults: defaults,
+                        logger: logger,
+                        loginItemService: loginService)
     }
 
     private func makeEnvironment(state: AppState,
@@ -68,8 +126,11 @@ final class AppLifecycleTests: XCTestCase {
 
     func testZeroWindowLoginLaunchInitializesStatusBarWithoutShowingWindow() throws {
         let defaults = makeDefaults()
+        defaults.set(true, forKey: AppPreferenceKey.autostartDesired)
         let (logger, logDirectory) = try makeLogger()
-        let state = makeState(defaults: defaults, logger: logger)
+        let backend = LaunchTestLoginBackend(status: .notRegistered)
+        backend.statusAfterRegister = .enabled
+        let state = makeState(defaults: defaults, logger: logger, loginBackend: backend)
         let presenter = LaunchTestPresenter()
         var installedStates: [AppState] = []
         var dockVisibility: [Bool] = []
@@ -90,6 +151,8 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(installedStates.count, 1, "状态栏安装不依赖视图挂载")
         XCTAssertTrue(installedStates.first === state)
         XCTAssertEqual(dockVisibility, [false])
+        XCTAssertEqual(backend.registerCalls, 1, "启动对账应独立于窗口执行")
+        XCTAssertEqual(state.autostartStatus, .enabled)
 
         let log = try logText(logger, directory: logDirectory)
         XCTAssertTrue(log.contains("检测到登录自启，静默驻留菜单栏"))
@@ -98,8 +161,11 @@ final class AppLifecycleTests: XCTestCase {
 
     func testManualLaunchShowsMainWindow() throws {
         let defaults = makeDefaults()
+        defaults.set(true, forKey: AppPreferenceKey.autostartDesired)
         let (logger, logDirectory) = try makeLogger()
-        let state = makeState(defaults: defaults, logger: logger)
+        let backend = LaunchTestLoginBackend(status: .notRegistered)
+        backend.statusAfterRegister = .enabled
+        let state = makeState(defaults: defaults, logger: logger, loginBackend: backend)
         let presenter = LaunchTestPresenter()
         var installedStates: [AppState] = []
         var dockVisibility: [Bool] = []
@@ -117,6 +183,7 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(presenter.showMainWindowCalls, 1)
         XCTAssertEqual(installedStates.count, 1)
         XCTAssertTrue(dockVisibility.isEmpty, "手动启动由 MainWindowController 负责置前与 Dock 显示")
+        XCTAssertEqual(backend.registerCalls, 1)
 
         let log = try logText(logger, directory: logDirectory)
         XCTAssertTrue(log.contains("手动启动，打开主窗口"))
@@ -126,7 +193,12 @@ final class AppLifecycleTests: XCTestCase {
     func testTestHostIsolationSkipsRealStartupSideEffects() throws {
         let defaults = makeDefaults()
         let (logger, _) = try makeLogger()
-        let state = makeState(defaults: defaults, logger: logger)
+        let backend = LaunchTestDelegateBackend()
+        let loginService = LoginItemService(backend: backend, defaults: defaults, logger: logger)
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             loginItemService: loginService)
         let presenter = LaunchTestPresenter()
         var makeStateCalls = 0
         var installCalls = 0
@@ -165,6 +237,7 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(resolveCalls, 0)
         XCTAssertEqual(presenter.configuredStates.count, 0)
         XCTAssertEqual(presenter.showMainWindowCalls, 0)
+        XCTAssertEqual(backend.registerCalls, 0)
     }
 
     func testReopenWithoutVisibleWindowsShowsMainWindow() {
