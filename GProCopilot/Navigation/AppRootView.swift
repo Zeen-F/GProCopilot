@@ -81,6 +81,7 @@ struct AppRootView: View {
                 .onTapGesture { state.dismissReleaseNotes() }
 
             ReleaseNotesSheet(info: info)
+                .padding(AppSpacing.lg)
                 .environmentObject(state)
                 .onExitCommand { state.dismissReleaseNotes() }
         }

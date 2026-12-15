@@ -354,6 +354,79 @@ final class AdbProvisionerTests: XCTestCase {
             XCTFail("ADB 未就绪时不应执行安装")
         }
     }
+
+    func testUpgradePushFailureAbortsBeforePmInstallAndCleansUniqueRemotePath() throws {
+        let clock = AdbProvisionerTestClock()
+        var commands: [String] = []
+        var remotePath: String?
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { clock.sleep($0) },
+            now: { clock.now() },
+            agentApkPathProvider: { "/tmp/fake-GProCopilotAgent.apk" },
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                commands.append(joined)
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.contains("install") {
+                    return .init(output: "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n", exitCode: 1)
+                }
+                if args.contains("push") {
+                    remotePath = args.last
+                    return .init(output: "adb: error: failed to copy\n", exitCode: 1)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        let result = provisioner.upgradeAgentInPlace(host: "192.0.2.20", package: AgentIdentity.package)
+        if case .success = result {
+            XCTFail("push 失败时升级必须返回错误")
+        }
+        XCTAssertFalse(commands.contains { $0.contains("pm install") },
+                       "push 失败后严禁继续执行 pm install：\(commands)")
+        let remote = try XCTUnwrap(remotePath)
+        XCTAssertNotNil(remote.range(
+            of: #"^/data/local/tmp/GProCopilotAgent-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.apk$"#,
+            options: .regularExpression), "远端临时路径必须唯一：\(remote)")
+        XCTAssertTrue(commands.contains { $0.contains("shell rm -f \(remote)") },
+                      "push 失败也必须清理远端临时 APK：\(commands)")
+    }
+
+    func testProcessRunnerTimesOutWhenPipesCloseEarlyAndReleasesSubsequentCommands() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GProCopilot-adb-timeout-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let marker = directory.appendingPathComponent("started")
+        let script = directory.appendingPathComponent("fake-adb")
+        try """
+        #!/bin/bash
+        if [ -f "\(marker.path)" ]; then
+            printf 'device\\n'
+            exit 0
+        fi
+        /usr/bin/touch "\(marker.path)"
+        exec 1>&-
+        exec 2>&-
+        trap '' TERM
+        exec /bin/sleep 30
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let provisioner = AdbProvisioner(adbPath: script.path, serverPort: "5099")
+        let start = Date()
+        let first = provisioner.deviceState(host: "192.0.2.20")
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertNotEqual(first, "device")
+        XCTAssertGreaterThanOrEqual(elapsed, 2.5, "应在 deviceState 的 3 秒超时后返回")
+        XCTAssertLessThan(elapsed, 5.0, "管道提前关闭后不能在进程退出等待上悬挂")
+
+        let secondStart = Date()
+        let second = provisioner.deviceState(host: "192.0.2.20")
+        XCTAssertEqual(second, "device", "超时回收后必须释放 channelLock，后续命令可继续执行")
+        XCTAssertLessThan(Date().timeIntervalSince(secondStart), 2.0)
+    }
 }
 
 private final class AdbProvisionerTestClock: @unchecked Sendable {

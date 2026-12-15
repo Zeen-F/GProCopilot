@@ -80,6 +80,7 @@ final class ConnectionCoordinator: ObservableObject {
     /// 同一时间最多执行一个自动升级流程；失败过的目标/版本在手动重试或重启前不再重复触发。
     private var isAgentUpgradeInProgress = false
     private var failedUpgradeKeys: Set<String> = []
+    private let pendingAdbRestoreStore: PendingAdbRestoreStore
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
 
@@ -103,6 +104,7 @@ final class ConnectionCoordinator: ObservableObject {
         self.session = session
         self.credentialsStore = credentialsStore
         self.defaults = defaults
+        self.pendingAdbRestoreStore = PendingAdbRestoreStore(defaults: defaults)
         self.defaultPort = defaultPort
         self.networkMonitorEnabled = networkMonitorEnabled
         self.networkReconnectDebounce = networkReconnectDebounce
@@ -245,7 +247,7 @@ final class ConnectionCoordinator: ObservableObject {
     // MARK: - 发现
 
     func discoverMonitors() async {
-        guard !isDiscovering else { return }
+        guard !isDiscovering, !isAgentUpgradeInProgress else { return }
         agentUninstallState = .idle
         isDiscovering = true
         setupError = nil
@@ -267,6 +269,7 @@ final class ConnectionCoordinator: ObservableObject {
     // MARK: - 首次配置与配对
 
     func setupMonitor(_ candidate: MonitorCandidate) async {
+        guard !isAgentUpgradeInProgress else { return }
         workflowGeneration &+= 1
         let gen = workflowGeneration
         cancelAutomaticReconnect()
@@ -397,6 +400,7 @@ final class ConnectionCoordinator: ObservableObject {
 
     @discardableResult
     func restoreSavedMonitor(forceUpgradeAttempt: Bool = false) async -> SavedRestoreOutcome {
+        guard !isAgentUpgradeInProgress else { return .aborted }
         guard let saved = savedMonitor else { return .aborted }
         workflowGeneration &+= 1
         let gen = workflowGeneration
@@ -452,6 +456,26 @@ final class ConnectionCoordinator: ObservableObject {
 
         guard workflowGeneration == gen else { return .aborted }
 
+        if pendingAdbRestoreStore.hasPending(deviceId: deviceId, host: saved.host) {
+            let restored = await makeUpgradeCoordinator().restorePendingAdbDisabled(
+                workflowGeneration: gen,
+                deviceId: deviceId,
+                host: saved.host,
+                endpoint: endpoint,
+                credentials: credentials)
+            guard workflowGeneration == gen else { return .aborted }
+            if restored {
+                pendingAdbRestoreStore.clear(deviceId: deviceId, host: saved.host)
+                if case .failed = agentUpgradeState {
+                    agentUpgradeState = .idle
+                }
+                onLog?(.info, "已恢复此前未完成的显示器 ADB 关闭设置")
+            } else {
+                agentUpgradeState = .failed("未能恢复显示器 ADB 关闭状态，请检查连接后重试")
+                onLog?(.warn, "恢复待关闭的 ADB 开关失败，保留告警以便重试")
+            }
+        }
+
         var effectiveCaps = caps
         if let bundledVersion = bundledVersionProvider(),
            AgentUpgradePolicy.shouldUpgrade(remoteVersionCode: caps.versionCode,
@@ -469,10 +493,14 @@ final class ConnectionCoordinator: ObservableObject {
                                                         endpoint: endpoint,
                                                         credentials: credentials,
                                                         caps: caps,
-                                                        bundledVersion: bundledVersion)
+                                                        bundledVersion: bundledVersion,
+                                                        workflowGeneration: gen)
                 isAgentUpgradeInProgress = false
+                let stillOwnsTarget = workflowGeneration == gen
+                    && savedMonitor?.deviceId == saved.deviceId
+                    && savedMonitor?.host == saved.host
 
-                guard workflowGeneration == gen else {
+                guard stillOwnsTarget else {
                     if agentUpgradeState == .upgrading { agentUpgradeState = .idle }
                     return .aborted
                 }
@@ -494,6 +522,9 @@ final class ConnectionCoordinator: ObservableObject {
                         setupError = message
                         return .failed
                     }
+                case .aborted:
+                    if agentUpgradeState == .upgrading { agentUpgradeState = .idle }
+                    return .aborted
                 }
                 setupMessage = "正在连接已保存的显示器..."
             } else if !shouldAttempt {
@@ -523,17 +554,12 @@ final class ConnectionCoordinator: ObservableObject {
     func retryAgentUpgrade() async {
         guard savedMonitor != nil, !isSetupInProgress, !isAgentUpgradeInProgress else { return }
         failedUpgradeKeys.removeAll()
-        agentUpgradeState = .idle
+        // 失败提示保留到待恢复 ADB 或升级流程确认成功后再清除。
         await restoreSavedMonitor(forceUpgradeAttempt: true)
     }
 
-    private func performAgentUpgrade(saved: SavedMonitor,
-                                     endpoint: AgentEndpoint,
-                                     credentials: AgentCredentials,
-                                     caps: MonitorCapabilities,
-                                     bundledVersion: Int) async -> AgentUpgradeOutcome {
-        let package = saved.packageName.isEmpty ? AgentIdentity.package : saved.packageName
-        let coordinator = AgentUpgradeCoordinator(
+    private func makeUpgradeCoordinator() -> AgentUpgradeCoordinator {
+        AgentUpgradeCoordinator(
             session: session,
             connectAdb: upgradeConnectHandler,
             upgradeAgent: upgradeAgentHandler,
@@ -541,14 +567,33 @@ final class ConnectionCoordinator: ObservableObject {
             logger: { [weak self] level, message in
                 self?.onLog?(level, message)
             },
-            now: Date.init)
+            now: Date.init,
+            pendingRestoreStore: pendingAdbRestoreStore,
+            validateOwnership: { [weak self] generation, deviceId, host in
+                guard let self else { return false }
+                return self.workflowGeneration == generation
+                    && self.savedMonitor?.deviceId == deviceId
+                    && self.savedMonitor?.host == host
+            })
+    }
+
+    private func performAgentUpgrade(saved: SavedMonitor,
+                                     endpoint: AgentEndpoint,
+                                     credentials: AgentCredentials,
+                                     caps: MonitorCapabilities,
+                                     bundledVersion: Int,
+                                     workflowGeneration: UInt64) async -> AgentUpgradeOutcome {
+        let package = saved.packageName.isEmpty ? AgentIdentity.package : saved.packageName
+        let coordinator = makeUpgradeCoordinator()
         return await coordinator.execute(AgentUpgradeRequest(
             host: saved.host,
             endpoint: endpoint,
             credentials: credentials,
             package: package,
             remoteVersionCode: caps.versionCode,
-            bundledVersionCode: bundledVersion))
+            bundledVersionCode: bundledVersion,
+            workflowGeneration: workflowGeneration,
+            deviceId: saved.deviceId ?? ""))
     }
 
     private static func upgradeKey(saved: SavedMonitor,
@@ -565,6 +610,12 @@ final class ConnectionCoordinator: ObservableObject {
         cancelAutomaticReconnect()
         agentUninstallState = .idle
         let previous = savedMonitor
+        let pendingCleanupHost: String?
+        if let deviceId = previous?.deviceId, !deviceId.isEmpty {
+            pendingCleanupHost = pendingAdbRestoreStore.take(deviceId: deviceId)
+        } else {
+            pendingCleanupHost = nil
+        }
         await session.disconnect()
         sessionState = .disconnected
         if let deviceId = previous?.deviceId, !deviceId.isEmpty {
@@ -579,6 +630,12 @@ final class ConnectionCoordinator: ObservableObject {
         failedUpgradeKeys.removeAll()
         MonitorConnectionPreferences.clear(from: defaults)
         rebuildActiveMonitorProfileCache()
+        if let pendingCleanupHost {
+            let handler = restoreAdbDisabledHandler
+            await Task.detached(priority: .utility) {
+                _ = handler(pendingCleanupHost)
+            }.value
+        }
         onLog?(.info, "已忘记已保存的显示器与配对凭据")
     }
 

@@ -4,6 +4,7 @@ enum AppPreferenceKey {
     static let savedMonitor = "gpro.monitor.saved"
     static let restoreOnConnect = "gpro.monitor.restoreOnConnect"
     static let lastConfirmedStates = "gpro.monitor.lastConfirmedStates"
+    static let pendingAdbRestore = "gpro.monitor.pendingAdbRestore"
 
     // MARK: - 画质方案与定时调度
     static let profilesConfig = "gpro.profiles.config"

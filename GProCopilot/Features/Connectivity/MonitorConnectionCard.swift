@@ -150,12 +150,15 @@ struct MonitorConnectionCard: View {
                 if showsDeviceInformation, state.savedMonitor != nil {
                     Button("重新连接") { state.restoreSavedMonitor() }
                         .appButton()
+                        .disabled(isAgentUpgradeInProgress)
                 }
                 Button("重新搜索") { state.discoverMonitors() }
                     .appButton()
+                    .disabled(isAgentUpgradeInProgress)
                 if state.savedMonitor != nil {
                     Button("忘记已保存的显示器") { confirmation = .forget }
                         .appButton()
+                        .disabled(isAgentUpgradeInProgress)
                 }
             }
         }
@@ -171,11 +174,14 @@ struct MonitorConnectionCard: View {
                     if showsDeviceInformation {
                         Button("重新连接") { state.restoreSavedMonitor() }
                             .appButton()
+                            .disabled(isAgentUpgradeInProgress)
                         Button("重新搜索") { state.discoverMonitors() }
                             .appButton()
+                            .disabled(isAgentUpgradeInProgress)
                     }
                     Button("忘记此显示器") { confirmation = .forget }
                         .appButton()
+                        .disabled(isAgentUpgradeInProgress)
                 }
             } else {
                 Text("已连接（当前连接未保存为默认显示器）")
@@ -194,10 +200,13 @@ struct MonitorConnectionCard: View {
                 HStack(spacing: AppSpacing.xs) {
                     Button("重新连接") { state.restoreSavedMonitor() }
                         .appButton(prominent: true)
+                        .disabled(isAgentUpgradeInProgress)
                     Button("重新搜索") { state.discoverMonitors() }
                         .appButton()
+                        .disabled(isAgentUpgradeInProgress)
                     Button("忘记此显示器") { confirmation = .forget }
                         .appButton()
+                        .disabled(isAgentUpgradeInProgress)
                 }
             } else {
                 Text("尚未配置显示器。GPro Copilot 会在局域网中搜索兼容的显示器。")
@@ -285,5 +294,10 @@ struct MonitorConnectionCard: View {
     private var statusLevel: AppStatusLevel {
         if state.isMonitorSetupInProgress || state.isDiscoveringMonitor { return .warning }
         return state.isConnected ? .success : .neutral
+    }
+
+    private var isAgentUpgradeInProgress: Bool {
+        if case .upgrading = state.agentUpgradeState { return true }
+        return false
     }
 }

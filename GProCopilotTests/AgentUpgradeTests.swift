@@ -303,6 +303,16 @@ final class AgentUpgradeTests: XCTestCase {
         return caps
     }
 
+    private func waitUntil(_ condition: @escaping () async -> Bool,
+                           timeout: TimeInterval = 3) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return true }
+            await Task.yield()
+        }
+        return await condition()
+    }
+
     private func prepare(defaults: UserDefaults,
                          credentials: AgentCredentials,
                          store: UpgradeCredentialsStore) throws -> SavedMonitor {
@@ -778,6 +788,313 @@ final class AgentUpgradeTests: XCTestCase {
             XCTAssertTrue(setCalls.isEmpty)
             XCTAssertFalse(log.values.contains { $0.hasPrefix("upgrade.") || $0.hasPrefix("adb.") })
         }
+    }
+
+    // MARK: - P0-1：升级目标归属与入口互斥
+
+    func testForgetDuringInstallAbortsSharedSessionAndRestoresOriginalHostViaShell() async throws {
+        let defaults = makeDefaults()
+        let credentials = try makeCredentials()
+        let store = UpgradeCredentialsStore()
+        _ = try prepare(defaults: defaults, credentials: credentials, store: store)
+        let log = UpgradeTestLog()
+        let session = UpgradeMockSession(connectCaps: [makeCaps(9), makeCaps(12)], log: log)
+        await session.seedSetting("adb_enabled", value: "0")
+        let gate = UpgradeInstallGate()
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: store,
+            defaults: defaults,
+            discoverHandler: {
+                log.record("upgrade.discover")
+                return []
+            },
+            provisionHandler: { _, _, _ in
+                log.record("upgrade.provision")
+                return .success(AgentIdentity.package)
+            },
+            pairingHandler: { _, _ in
+                log.record("upgrade.pair")
+                return .failure(MonitorConnectionError("unexpected pairing"))
+            },
+            edidReader: { .unavailable },
+            bundledVersionProvider: { 12 },
+            upgradeConnectHandler: { host in
+                log.record("upgrade.connect:\(host)")
+                return AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            upgradeAgentHandler: { host, package in
+                log.record("upgrade.install:\(host)")
+                return gate.install(host, package)
+            },
+            restoreAdbDisabledHandler: { host in
+                log.record("upgrade.shell:\(host)")
+                return true
+            },
+            networkMonitorEnabled: false)
+        coord.onLog = { _, message in log.record("log:\(message)") }
+
+        await coord.start()
+        let restoreTask = Task { await coord.restoreSavedMonitor() }
+        let entered = await waitUntil { gate.entered == 1 }
+        XCTAssertTrue(entered, "升级应进入后台安装阶段")
+        XCTAssertTrue(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"),
+                      "临时开启 ADB 前必须已持久化待恢复标记")
+
+        await coord.discoverMonitors()
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.30", model: "Other", manufacturer: "Xiaomi", serial: nil))
+        let concurrentRestore = await coord.restoreSavedMonitor()
+        XCTAssertEqual(concurrentRestore, .aborted, "升级进行中应忽略并发重连")
+
+        await coord.forgetSavedMonitor()
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"),
+                       "显式忘记设备后应清除待恢复标记")
+
+        gate.release()
+        let outcome = await restoreTask.value
+        XCTAssertEqual(outcome, .aborted)
+        let shellObserved = await waitUntil {
+            log.values.contains("upgrade.shell:192.0.2.20")
+        }
+        XCTAssertTrue(shellObserved)
+
+        let connectCalls = await session.connectCalls
+        XCTAssertEqual(connectCalls, 1, "安装返回后发现目标已忘记，不得重连共享会话")
+        let setCalls = await session.setSettingCalls
+        XCTAssertEqual(setCalls.map { "\($0.0)=\($0.1)" }, ["adb_enabled=1"],
+                       "忘记后不得经由共享 v3 会话下发旧设备的恢复指令")
+        let shellHosts = log.values.filter { $0.hasPrefix("upgrade.shell:") }
+        XCTAssertFalse(shellHosts.isEmpty, "应仅针对原 host 走独立 ADB shell 恢复")
+        XCTAssertTrue(shellHosts.allSatisfy { $0 == "upgrade.shell:192.0.2.20" })
+        XCTAssertFalse(log.values.contains("upgrade.discover"), "升级期间搜索入口必须互斥")
+        XCTAssertFalse(log.values.contains("upgrade.provision"), "升级期间配置入口必须互斥")
+        XCTAssertFalse(log.values.contains("upgrade.pair"), "升级期间配置入口必须互斥")
+        XCTAssertEqual(coord.agentUpgradeState, .idle)
+    }
+
+    func testOwnershipLossAfterInstallAbortsReconnectAndSkipsSharedSessionWrites() async throws {
+        let defaults = makeDefaults()
+        let credentials = try makeCredentials()
+        let log = UpgradeTestLog()
+        let session = UpgradeMockSession(connectCaps: [makeCaps(12)], log: log)
+        await session.seedSetting("adb_enabled", value: "0")
+        let gate = UpgradeInstallGate()
+        let owned = UpgradeOwnershipFlag()
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        let coordinator = AgentUpgradeCoordinator(
+            session: session,
+            connectAdb: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            upgradeAgent: { host, package in gate.install(host, package) },
+            restoreAdbViaShell: { host in
+                log.record("upgrade.shell:\(host)")
+                return true
+            },
+            logger: { _, _ in },
+            now: Date.init,
+            pendingRestoreStore: pending,
+            validateOwnership: { _, _, _ in owned.isOwned })
+        let request = AgentUpgradeRequest(
+            host: "192.0.2.20",
+            endpoint: try AgentEndpoint(host: "192.0.2.20", port: 39876),
+            credentials: credentials,
+            package: AgentIdentity.package,
+            remoteVersionCode: 9,
+            bundledVersionCode: 12,
+            workflowGeneration: 7,
+            deviceId: credentials.deviceId)
+
+        let task = Task { await coordinator.execute(request) }
+        let entered = await waitUntil { gate.entered == 1 }
+        XCTAssertTrue(entered)
+        owned.set(false)
+        gate.release()
+        let outcome = await task.value
+
+        XCTAssertEqual(outcome, .aborted)
+        let connectCalls = await session.connectCalls
+        XCTAssertEqual(connectCalls, 0, "后台安装返回后不得重连已切换/已忘记的目标")
+        let setCalls = await session.setSettingCalls
+        XCTAssertEqual(setCalls.map { "\($0.0)=\($0.1)" }, ["adb_enabled=1"])
+        XCTAssertEqual(log.values.filter { $0 == "upgrade.shell:192.0.2.20" }.count, 1)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"))
+    }
+
+    // MARK: - P0-2：待恢复 ADB 义务
+
+    func testRetryRunsPendingAdbCleanupEvenWhenVersionAlreadyMatchesAndClearsWarning() async throws {
+        let defaults = makeDefaults()
+        let credentials = try makeCredentials()
+        let store = UpgradeCredentialsStore()
+        _ = try prepare(defaults: defaults, credentials: credentials, store: store)
+        let log = UpgradeTestLog()
+        let session = UpgradeMockSession(
+            connectCaps: [makeCaps(9), makeCaps(12), makeCaps(12), makeCaps(12)], log: log)
+        await session.seedSetting("adb_enabled", value: "0")
+        await session.setFailingSetValues(["0"])
+        let shell = UpgradeShellStub(failures: 1)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: store,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            bundledVersionProvider: { 12 },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            upgradeAgentHandler: { _, _ in
+                log.record("upgrade.install")
+                return .success(())
+            },
+            restoreAdbDisabledHandler: { host in
+                log.record("upgrade.shell:\(host)")
+                return shell.restore(host)
+            },
+            networkMonitorEnabled: false)
+
+        await coord.start()
+        _ = await coord.restoreSavedMonitor()
+        guard case .failed = coord.agentUpgradeState else {
+            return XCTFail("v3 与 shell 恢复均失败时应保留失败告警")
+        }
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        XCTAssertTrue(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"))
+        XCTAssertEqual(shell.calls, 1)
+
+        await coord.retryAgentUpgrade()
+
+        XCTAssertEqual(coord.agentUpgradeState, .idle, "确认恢复 ADB 关闭后应清除失败告警")
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"))
+        XCTAssertGreaterThanOrEqual(shell.calls, 2, "版本已一致时重试仍必须执行 ADB 关闭清理")
+        XCTAssertEqual(shell.hosts, ["192.0.2.20", "192.0.2.20"])
+        let getCalls = await session.getSettingCalls
+        XCTAssertEqual(getCalls.count, 1, "重试清理不受版本升级流程限制，不应重新读取/开启 ADB")
+        XCTAssertEqual(log.values.filter { $0 == "upgrade.install" }.count, 1,
+                       "版本已一致时重试不应再次安装 APK")
+    }
+
+    func testPendingMarkerTreatsExistingAdbEnabledOneAsOriginallyOff() async throws {
+        let defaults = makeDefaults()
+        let credentials = try makeCredentials()
+        let log = UpgradeTestLog()
+        let session = UpgradeMockSession(connectCaps: [makeCaps(12)], log: log)
+        await session.seedSetting("adb_enabled", value: "1")
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        pending.mark(deviceId: credentials.deviceId, host: "192.0.2.20")
+        let coordinator = AgentUpgradeCoordinator(
+            session: session,
+            connectAdb: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            upgradeAgent: { _, _ in .success(()) },
+            restoreAdbViaShell: { host in
+                log.record("upgrade.shell:\(host)")
+                return true
+            },
+            logger: { _, _ in },
+            now: Date.init,
+            pendingRestoreStore: pending)
+
+        let outcome = await coordinator.execute(AgentUpgradeRequest(
+            host: "192.0.2.20",
+            endpoint: try AgentEndpoint(host: "192.0.2.20", port: 39876),
+            credentials: credentials,
+            package: AgentIdentity.package,
+            remoteVersionCode: 9,
+            bundledVersionCode: 12,
+            workflowGeneration: 1,
+            deviceId: credentials.deviceId))
+
+        guard case .upgraded(let caps) = outcome else {
+            return XCTFail("应完成升级并恢复待关闭的 ADB：\(outcome)")
+        }
+        XCTAssertEqual(caps.versionCode, 12)
+        let setCalls = await session.setSettingCalls
+        XCTAssertEqual(setCalls.map { "\($0.0)=\($0.1)" }, ["adb_enabled=0"],
+                       "存在待恢复标记时即使读到 1 也应按原基线 0 处理并恢复关闭")
+        XCTAssertFalse(log.values.contains("upgrade.shell:192.0.2.20"),
+                       "v3 恢复成功时不应走 shell 兜底")
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: "192.0.2.20"))
+    }
+}
+
+private final class UpgradeInstallGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _entered = 0
+    private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+    func install(_ host: String, _ package: String) -> Result<Void, Error> {
+        lock.lock()
+        _entered += 1
+        lock.unlock()
+        releaseSemaphore.wait()
+        return .success(())
+    }
+
+    var entered: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _entered
+    }
+
+    func release() {
+        releaseSemaphore.signal()
+    }
+}
+
+private final class UpgradeShellStub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remainingFailures: Int
+    private var _calls = 0
+    private var _hosts: [String] = []
+
+    init(failures: Int) {
+        self.remainingFailures = failures
+    }
+
+    func restore(_ host: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        _calls += 1
+        _hosts.append(host)
+        if remainingFailures > 0 {
+            remainingFailures -= 1
+            return false
+        }
+        return true
+    }
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _calls
+    }
+
+    var hosts: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _hosts
+    }
+}
+
+private final class UpgradeOwnershipFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = true
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    var isOwned: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

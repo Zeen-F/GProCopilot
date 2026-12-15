@@ -570,6 +570,31 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
     }
 
+    func testForgetSavedMonitorClearsPendingAdbRestoreAndTriggersShellCleanup() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        pending.mark(deviceId: credentials.deviceId, host: saved.host)
+        let shellCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            restoreAdbDisabledHandler: { host in
+                shellCalls.append(host)
+                return true
+            })
+
+        await coord.start()
+        await coord.forgetSavedMonitor()
+
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: saved.host))
+        let triggered = await waitUntil { !shellCalls.values.isEmpty }
+        XCTAssertTrue(triggered, "忘记设备时应尽力触发一次原 host 的后台 ADB 清理")
+        XCTAssertEqual(shellCalls.values, [saved.host])
+    }
+
     // MARK: - 网络变化与自动重连
 
     private func waitUntil(_ condition: @escaping () async -> Bool,

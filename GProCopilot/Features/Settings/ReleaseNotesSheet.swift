@@ -28,7 +28,7 @@ struct ReleaseNotesSheet: View {
                 .padding(.top, AppSpacing.md)
         }
         .padding(AppSpacing.xl)
-        .frame(width: 560, height: 440)
+        .frame(maxWidth: 560, maxHeight: 440)
         .background(AppColors.elevatedSurface(colorScheme))
         .clipShape(RoundedRectangle(cornerRadius: AppSpacing.cardCorner, style: .continuous))
         .overlay {

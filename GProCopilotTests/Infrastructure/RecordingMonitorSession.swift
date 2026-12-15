@@ -28,6 +28,16 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     private var volumeObserver: CheckedContinuation<Void, Never>?
     private var holdConnection = false
     private var connectionWaiter: CheckedContinuation<Void, Error>?
+    private var holdFetchState = false
+    private var fetchStateWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func holdFetchStateResponses() { holdFetchState = true }
+    func releaseFetchStateResponses() {
+        holdFetchState = false
+        let waiters = fetchStateWaiters
+        fetchStateWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
 
     func holdConnectionAttempts() { holdConnection = true }
     func completeConnectionAttempt(fail: Bool = false, message: String = "显示器暂时无法连接，请检查网络") {
@@ -94,7 +104,15 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     func ping() async throws -> TimeInterval {
         return 0.012
     }
-    func fetchState() async throws -> MonitorDeviceState { stateReads += 1; return deviceState }
+    func fetchState() async throws -> MonitorDeviceState {
+        stateReads += 1
+        if holdFetchState {
+            await withCheckedContinuation { continuation in
+                fetchStateWaiters.append(continuation)
+            }
+        }
+        return deviceState
+    }
     func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState {
         if holdVolume {
             try await withCheckedThrowingContinuation { continuation in

@@ -79,7 +79,7 @@ final class AppState: ObservableObject {
     private var hdrToggleTask: Task<Void, Never>?
     private var persistStateTask: Task<Void, Never>?
     private var confirmedStateTask: Task<Void, Never>?
-    private var connectionGeneration: UInt64 = 0
+    private(set) var connectionGeneration: UInt64 = 0
     private var restoredConnectionGeneration: UInt64 = 0
     private var isConnectionInitializing = false
     /// 外接背光拖动期间暂停把管线快照广播到整个视图树；滑块由本地 @State 驱动。
@@ -390,7 +390,16 @@ final class AppState: ObservableObject {
               let saved = deviceStateStore.load(deviceId: deviceId),
               !saved.isEmpty else { return }
 
+        let isStillCurrent = { [weak self] in
+            guard let self else { return false }
+            return generation == self.connectionGeneration
+                && self.isConnected
+                && self.currentDeviceId == deviceId
+        }
+        guard isStillCurrent() else { return }
+
         let currentDevice = try? await session.fetchState()
+        guard isStillCurrent() else { return }
         let currentState = SavedDeviceControlState(
             backlight: currentDevice?.backlight ?? snapshot.backlight,
             volume: currentDevice?.volume ?? snapshot.volume,
@@ -413,9 +422,10 @@ final class AppState: ObservableObject {
             skipBacklightForProfile: skipBacklightForProfile,
             volumeSetMayUnmute: true
         )
-        guard !plan.isEmpty else { return }
+        guard isStillCurrent(), !plan.isEmpty else { return }
 
         if let targetBacklight = plan.targetBacklight {
+            guard isStillCurrent() else { return }
             try? await pipeline.setBacklight(
                 targetBacklight,
                 rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
@@ -424,9 +434,11 @@ final class AppState: ObservableObject {
             )
         }
         if let targetVolume = plan.targetVolume {
+            guard isStillCurrent() else { return }
             try? await pipeline.setVolume(targetVolume, debounceMs: 0)
         }
         if let targetMuted = plan.targetMuted {
+            guard isStillCurrent() else { return }
             try? await pipeline.setMuted(targetMuted)
         }
         logger.log(.info, module: "Connection",

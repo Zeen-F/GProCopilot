@@ -27,6 +27,31 @@ struct AdbConnectRetryResult: Equatable, Sendable {
     let lastState: String
 }
 
+private final class ProcessOutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stdoutData = Data()
+    private var stderrData = Data()
+
+    func appendStdout(_ data: Data) {
+        lock.lock()
+        stdoutData.append(data)
+        lock.unlock()
+    }
+
+    func appendStderr(_ data: Data) {
+        lock.lock()
+        stderrData.append(data)
+        lock.unlock()
+    }
+
+    var output: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return (String(data: stdoutData, encoding: .utf8) ?? "")
+            + (String(data: stderrData, encoding: .utf8) ?? "")
+    }
+}
+
 /// 精简的 ADB 首次配置与发现工具。
 ///
 /// 仅用于：局域网发现探测、首次部署 Agent APK、授予权限/拉起服务、原生配对。
@@ -291,7 +316,7 @@ final class AdbProvisioner {
                 return .failure(MonitorConnectionError("Agent 权限未就绪：\(status)"))
             }
 
-            let port = package.hasSuffix(".debug") ? 39877 : 39876
+            let port = Int(AgentIdentity.port)
             let listenDeadline = now().addingTimeInterval(4)
             var listening = false
             while now() < listenDeadline {
@@ -671,11 +696,17 @@ final class AdbProvisioner {
         }
         if result.output.contains("Success") { return (true, result.output) }
 
-        let remote = "/data/local/tmp/GProCopilotAgent.apk"
+        let remote = "/data/local/tmp/GProCopilotAgent-\(UUID().uuidString).apk"
+        defer {
+            _ = run(["-s", target, "shell", "rm -f \(remote)"], timeout: 10)
+        }
         var pushed = run(["-s", target, "push", path, remote], timeout: 60)
         if AdbTransportFailure.matches(pushed.output) {
             _ = ensureConnected(target: target)
             pushed = run(["-s", target, "push", path, remote], timeout: 60)
+        }
+        guard pushed.exitCode == 0, !AdbTransportFailure.matches(pushed.output) else {
+            return (false, result.output + "\n[push fallback]\n\(pushed.output)")
         }
         var pm = shell("pm install -r -d \(remote)", target: target)
         if pm.contains("Success") { return (true, pm) }
@@ -813,20 +844,25 @@ final class AdbProvisioner {
         process.standardOutput = stdout
         process.standardError = stderr
 
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exitSemaphore.signal() }
+
         do {
             try process.run()
         } catch {
+            closePipeReadHandles(stdout, stderr)
             return ProcessResult(output: "执行失败: \(error.localizedDescription)", exitCode: -1)
         }
+        // 父进程不再持有写端，子进程关闭/退出时读取线程才能看到 EOF。
+        try? stdout.fileHandleForWriting.close()
+        try? stderr.fileHandleForWriting.close()
 
         processLock.lock()
         hasUsedAdbServer = true
         if isShuttingDown {
             processLock.unlock()
-            process.terminate()
-            let deadline = Date().addingTimeInterval(1)
-            while process.isRunning && Date() < deadline { usleep(20_000) }
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            terminateAndReap(process)
+            closePipeReadHandles(stdout, stderr)
             return ProcessResult(output: "应用正在退出", exitCode: -1)
         }
         activeProcesses[process.processIdentifier] = process
@@ -837,25 +873,69 @@ final class AdbProvisioner {
             processLock.unlock()
         }
 
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async { outData = stdout.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        group.enter()
-        DispatchQueue.global().async { errData = stderr.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+        let outputBuffer = ProcessOutputBuffer()
+        let readGroup = DispatchGroup()
+        startPipeReader(stdout.fileHandleForReading, group: readGroup) { outputBuffer.appendStdout($0) }
+        startPipeReader(stderr.fileHandleForReading, group: readGroup) { outputBuffer.appendStderr($0) }
 
-        if group.wait(timeout: .now() + timeout) == .timedOut {
+        // 超时定时器与 terminationHandler 都通过信号唤醒等待，直接以进程退出为完成条件，
+        // 不依赖 stdout/stderr 管道 EOF。
+        let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
+        let millis = max(0, Int((timeout * 1000).rounded()))
+        timeoutTimer.schedule(deadline: .now() + .milliseconds(millis))
+        timeoutTimer.setEventHandler { exitSemaphore.signal() }
+        timeoutTimer.resume()
+        exitSemaphore.wait()
+        timeoutTimer.cancel()
+
+        if process.isRunning {
             process.terminate()
-            if group.wait(timeout: .now() + 2) == .timedOut {
+            let graceDeadline = Date().addingTimeInterval(0.25)
+            while process.isRunning && Date() < graceDeadline {
+                usleep(5_000)
+            }
+            if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
-                _ = group.wait(timeout: .now() + 2)
             }
         }
         process.waitUntilExit()
 
-        let output = (String(data: outData, encoding: .utf8) ?? "")
-            + (String(data: errData, encoding: .utf8) ?? "")
-        return ProcessResult(output: output, exitCode: process.terminationStatus)
+        if readGroup.wait(timeout: .now() + .milliseconds(500)) == .timedOut {
+            closePipeReadHandles(stdout, stderr)
+            _ = readGroup.wait(timeout: .now() + .milliseconds(500))
+        } else {
+            closePipeReadHandles(stdout, stderr)
+        }
+        return ProcessResult(output: outputBuffer.output, exitCode: process.terminationStatus)
+    }
+
+    private func startPipeReader(_ handle: FileHandle,
+                                 group: DispatchGroup,
+                                 append: @escaping @Sendable (Data) -> Void) {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = handle.readDataToEndOfFile()
+            append(data)
+            group.leave()
+        }
+    }
+
+    private func closePipeReadHandles(_ stdout: Pipe, _ stderr: Pipe) {
+        try? stdout.fileHandleForReading.close()
+        try? stderr.fileHandleForReading.close()
+    }
+
+    private func terminateAndReap(_ process: Process) {
+        if process.isRunning {
+            process.terminate()
+            let graceDeadline = Date().addingTimeInterval(0.25)
+            while process.isRunning && Date() < graceDeadline {
+                usleep(5_000)
+            }
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        process.waitUntilExit()
     }
 }

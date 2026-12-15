@@ -524,6 +524,47 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(countAfterSwitch, countBeforeSwitch)
     }
 
+    func testConnectionRestoreAbortsWritesWhenGenerationAdvancesDuringFetchState() async {
+        let suite = "AppStateTests.Generation.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "127.0.0.1", port: 39876, deviceId: "dev-1",
+            model: "G Pro 27U 2026", adbSerial: nil,
+            packageName: "com.silencelee.agent"
+        ), to: defaults)
+        let store = DeviceControlStateStore(defaults: defaults)
+        store.save(SavedDeviceControlState(backlight: 72, volume: 35, muted: true), for: "dev-1")
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(MonitorDeviceState(volume: 20, muted: false, backlight: 30))
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+
+        await session.holdFetchStateResponses()
+        let readsBefore = await session.stateReads
+        state.connection.onConnected?()
+        let generation = state.connectionGeneration
+        let restoreTask = Task { await state.restoreLastConfirmedStateIfNeeded(for: generation) }
+        try? await Task.sleep(for: .milliseconds(80))
+        let fetchReached = await session.stateReads > readsBefore
+        XCTAssertTrue(fetchReached, "连接初始化应进入 fetchState 等待点")
+
+        await state.connection.forgetSavedMonitor()
+        await session.releaseFetchStateResponses()
+        await restoreTask.value
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let writes = await session.writes
+        XCTAssertFalse(writes.contains { $0.hasPrefix("ramp=") || $0.hasPrefix("backlight=") },
+                       "fetchState 期间代际推进后不得继续写背光：\(writes)")
+        XCTAssertFalse(writes.contains { $0.hasPrefix("volume=") },
+                       "fetchState 期间代际推进后不得继续写音量：\(writes)")
+        XCTAssertFalse(writes.contains { $0.hasPrefix("mute=") },
+                       "fetchState 期间代际推进后不得继续写静音：\(writes)")
+    }
+
     func testConfirmedVolumePersistsWithoutSnapshotChange() async throws {
         let suite = "AppStateTests.Persist.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
