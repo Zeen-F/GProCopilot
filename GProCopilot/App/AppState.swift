@@ -566,6 +566,12 @@ final class AppState: ObservableObject {
         Task { await connection.uninstallAgent() }
     }
 
+    var agentUpgradeState: AgentUpgradeState { connection.agentUpgradeState }
+
+    func retryAgentUpgrade() {
+        Task { await connection.retryAgentUpgrade() }
+    }
+
     // MARK: - 快照派生状态
 
     var activeSource: String { snapshot.activeSourceName }

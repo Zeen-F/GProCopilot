@@ -28,6 +28,10 @@ final class ConnectionCoordinator: ObservableObject {
                                           _ package: String) -> Result<AgentCredentials, Error>
     typealias EDIDReader = @Sendable () -> MonitorEDIDReadResult
     typealias UninstallHandler = @Sendable (_ host: String, _ package: String) -> Result<Void, Error>
+    typealias BundledVersionProvider = @Sendable () -> Int?
+    typealias UpgradeConnectHandler = @Sendable (_ host: String) -> AdbConnectRetryResult
+    typealias UpgradeAgentHandler = @Sendable (_ host: String, _ package: String) -> Result<Void, Error>
+    typealias RestoreAdbDisabledHandler = @Sendable (_ host: String) -> Bool
 
     @Published private(set) var savedMonitor: SavedMonitor?
     @Published private(set) var candidates: [MonitorCandidate] = []
@@ -40,6 +44,7 @@ final class ConnectionCoordinator: ObservableObject {
     @Published private(set) var monitorEDIDIdentifier: String?
     @Published private(set) var isMonitorAttachedToMac = false
     @Published private(set) var agentUninstallState: AgentUninstallState = .idle
+    @Published private(set) var agentUpgradeState: AgentUpgradeState = .idle
 
     let session: MonitorSessionProtocol
     let defaultPort: Int
@@ -54,6 +59,10 @@ final class ConnectionCoordinator: ObservableObject {
     private let pairingHandler: PairingHandler
     private let edidReader: EDIDReader
     private let uninstallHandler: UninstallHandler
+    private let bundledVersionProvider: BundledVersionProvider
+    private let upgradeConnectHandler: UpgradeConnectHandler
+    private let upgradeAgentHandler: UpgradeAgentHandler
+    private let restoreAdbDisabledHandler: RestoreAdbDisabledHandler
     private let networkMonitorEnabled: Bool
     private let networkReconnectDebounce: Duration
     private let reconnectBackoff: [Duration]
@@ -68,6 +77,9 @@ final class ConnectionCoordinator: ObservableObject {
     private var reconnectAttempt = 0
     private var isAttemptingAutomaticReconnect = false
     private var workflowGeneration: UInt64 = 0
+    /// 同一时间最多执行一个自动升级流程；失败过的目标/版本在手动重试或重启前不再重复触发。
+    private var isAgentUpgradeInProgress = false
+    private var failedUpgradeKeys: Set<String> = []
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
 
@@ -81,6 +93,10 @@ final class ConnectionCoordinator: ObservableObject {
          pairingHandler: PairingHandler? = nil,
          uninstallHandler: UninstallHandler? = nil,
          edidReader: EDIDReader? = nil,
+         bundledVersionProvider: BundledVersionProvider? = nil,
+         upgradeConnectHandler: UpgradeConnectHandler? = nil,
+         upgradeAgentHandler: UpgradeAgentHandler? = nil,
+         restoreAdbDisabledHandler: RestoreAdbDisabledHandler? = nil,
          networkMonitorEnabled: Bool = true,
          networkReconnectDebounce: Duration = .milliseconds(1500),
          reconnectBackoff: [Duration] = [.seconds(3), .seconds(8), .seconds(20)]) {
@@ -109,6 +125,18 @@ final class ConnectionCoordinator: ObservableObject {
             activeProvisioner.uninstallAgent(host: host, package: package)
         }
         self.edidReader = edidReader ?? { MonitorEDIDReader.readCurrentMonitor() }
+        self.bundledVersionProvider = bundledVersionProvider ?? {
+            AdbProvisioner.bundledAgentVersionCode()
+        }
+        self.upgradeConnectHandler = upgradeConnectHandler ?? { host in
+            activeProvisioner.connectWithRetry(host: host)
+        }
+        self.upgradeAgentHandler = upgradeAgentHandler ?? { host, package in
+            activeProvisioner.upgradeAgentInPlace(host: host, package: package)
+        }
+        self.restoreAdbDisabledHandler = restoreAdbDisabledHandler ?? { host in
+            activeProvisioner.setAdbEnabledViaShell(host: host, enabled: false)
+        }
 
         self.savedMonitor = MonitorConnectionPreferences.load(from: defaults)
         refreshAttachmentState()
@@ -356,6 +384,8 @@ final class ConnectionCoordinator: ObservableObject {
         candidates = []
         setupMessage = nil
         setupError = nil
+        agentUpgradeState = .idle
+        failedUpgradeKeys.removeAll()
         refreshAttachmentState()
         rebuildActiveMonitorProfileCache()
         onLog?(.info, "已配置并连接显示器 \(record.host)")
@@ -366,7 +396,7 @@ final class ConnectionCoordinator: ObservableObject {
     // MARK: - 日常无 ADB 重连
 
     @discardableResult
-    func restoreSavedMonitor() async -> SavedRestoreOutcome {
+    func restoreSavedMonitor(forceUpgradeAttempt: Bool = false) async -> SavedRestoreOutcome {
         guard let saved = savedMonitor else { return .aborted }
         workflowGeneration &+= 1
         let gen = workflowGeneration
@@ -421,7 +451,60 @@ final class ConnectionCoordinator: ObservableObject {
         }
 
         guard workflowGeneration == gen else { return .aborted }
-        sessionState = .connected(endpoint, caps)
+
+        var effectiveCaps = caps
+        if let bundledVersion = bundledVersionProvider(),
+           AgentUpgradePolicy.shouldUpgrade(remoteVersionCode: caps.versionCode,
+                                            bundledVersionCode: bundledVersion) {
+            let targetKey = Self.upgradeKey(saved: saved,
+                                            remoteVersionCode: caps.versionCode,
+                                            bundledVersionCode: bundledVersion)
+            let shouldAttempt = forceUpgradeAttempt || !failedUpgradeKeys.contains(targetKey)
+            if shouldAttempt && !isAgentUpgradeInProgress {
+                sessionState = .connected(endpoint, caps)
+                agentUpgradeState = .upgrading
+                setupMessage = "正在自动更新显示器端服务…"
+                isAgentUpgradeInProgress = true
+                let outcome = await performAgentUpgrade(saved: saved,
+                                                        endpoint: endpoint,
+                                                        credentials: credentials,
+                                                        caps: caps,
+                                                        bundledVersion: bundledVersion)
+                isAgentUpgradeInProgress = false
+
+                guard workflowGeneration == gen else {
+                    if agentUpgradeState == .upgrading { agentUpgradeState = .idle }
+                    return .aborted
+                }
+                switch outcome {
+                case .upgraded(let newCaps):
+                    agentUpgradeState = .succeeded
+                    effectiveCaps = newCaps
+                    sessionState = .connected(endpoint, newCaps)
+                    onLog?(.info,
+                           "显示器端 Agent 已自动升级到版本 \(newCaps.versionCode) 并恢复连接")
+                case .failed(let message, let connectedCaps):
+                    failedUpgradeKeys.insert(targetKey)
+                    agentUpgradeState = .failed(message)
+                    onLog?(.error, "显示器端 Agent 自动升级失败：\(message)")
+                    if let connectedCaps {
+                        effectiveCaps = connectedCaps
+                        sessionState = .connected(endpoint, connectedCaps)
+                    } else {
+                        setupError = message
+                        return .failed
+                    }
+                }
+                setupMessage = "正在连接已保存的显示器..."
+            } else if !shouldAttempt {
+                onLog?(.info,
+                       "跳过已失败的自动升级（等待手动重试）：设备版本 \(caps.versionCode)，"
+                       + "内置版本 \(bundledVersion)")
+            }
+        }
+
+        guard workflowGeneration == gen else { return .aborted }
+        sessionState = .connected(endpoint, effectiveCaps)
 
         candidates = []
         setupError = nil
@@ -432,6 +515,47 @@ final class ConnectionCoordinator: ObservableObject {
         cancelAutomaticReconnect()
         onConnected?()
         return .connected
+    }
+
+    // MARK: - 显示器端 Agent 自动升级
+
+    /// 手动重试升级：清除失败冷却并强制走一次升级流程。
+    func retryAgentUpgrade() async {
+        guard savedMonitor != nil, !isSetupInProgress, !isAgentUpgradeInProgress else { return }
+        failedUpgradeKeys.removeAll()
+        agentUpgradeState = .idle
+        await restoreSavedMonitor(forceUpgradeAttempt: true)
+    }
+
+    private func performAgentUpgrade(saved: SavedMonitor,
+                                     endpoint: AgentEndpoint,
+                                     credentials: AgentCredentials,
+                                     caps: MonitorCapabilities,
+                                     bundledVersion: Int) async -> AgentUpgradeOutcome {
+        let package = saved.packageName.isEmpty ? AgentIdentity.package : saved.packageName
+        let coordinator = AgentUpgradeCoordinator(
+            session: session,
+            connectAdb: upgradeConnectHandler,
+            upgradeAgent: upgradeAgentHandler,
+            restoreAdbViaShell: restoreAdbDisabledHandler,
+            logger: { [weak self] level, message in
+                self?.onLog?(level, message)
+            },
+            now: Date.init)
+        return await coordinator.execute(AgentUpgradeRequest(
+            host: saved.host,
+            endpoint: endpoint,
+            credentials: credentials,
+            package: package,
+            remoteVersionCode: caps.versionCode,
+            bundledVersionCode: bundledVersion))
+    }
+
+    private static func upgradeKey(saved: SavedMonitor,
+                                   remoteVersionCode: Int,
+                                   bundledVersionCode: Int) -> String {
+        "\(saved.host):\(saved.port)|\(saved.deviceId ?? "")|\(saved.packageName)|"
+            + "\(remoteVersionCode)->\(bundledVersionCode)"
     }
 
     // MARK: - 忘记已保存显示器
@@ -451,6 +575,8 @@ final class ConnectionCoordinator: ObservableObject {
         isSetupInProgress = false
         setupMessage = nil
         setupError = nil
+        agentUpgradeState = .idle
+        failedUpgradeKeys.removeAll()
         MonitorConnectionPreferences.clear(from: defaults)
         rebuildActiveMonitorProfileCache()
         onLog?(.info, "已忘记已保存的显示器与配对凭据")

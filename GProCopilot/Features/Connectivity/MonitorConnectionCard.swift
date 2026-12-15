@@ -40,6 +40,8 @@ struct MonitorConnectionCard: View {
                     StatusBanner(title: "连接提示", message: error, level: .warning)
                 }
 
+                upgradeStatus
+
                 content
 
                 if showsDeviceInformation {
@@ -73,8 +75,37 @@ struct MonitorConnectionCard: View {
     }
 
     @ViewBuilder
+    private var upgradeStatus: some View {
+        switch state.agentUpgradeState {
+        case .upgrading:
+            HStack(spacing: AppSpacing.sm) {
+                ProgressView().controlSize(.small)
+                Text("正在自动更新显示器端服务…")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+        case .failed(let message):
+            StatusBanner(
+                title: "显示器端服务自动更新失败",
+                message: message,
+                level: .warning,
+                actionTitle: "重试升级",
+                action: { state.retryAgentUpgrade() }
+            )
+        case .idle, .succeeded:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
     private var content: some View {
-        if state.isMonitorSetupInProgress {
+        if case .upgrading = state.agentUpgradeState {
+            if state.isConnected {
+                connectedState
+            } else {
+                idleState
+            }
+        } else if state.isMonitorSetupInProgress {
             HStack(spacing: AppSpacing.sm) {
                 ProgressView().controlSize(.small)
                 Text(state.monitorSetupMessage ?? "正在配置显示器…")

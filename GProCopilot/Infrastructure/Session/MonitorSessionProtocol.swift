@@ -23,9 +23,11 @@ struct MonitorCapabilities: Equatable, Sendable {
 
     static let none = MonitorCapabilities()
 
+    /// 全能力占位配置。`versionCode` 固定为 0，表示“未从握手获得版本”，
+    /// 避免缺失 caps 被误判为可自动升级的旧版本 Agent。
     static let full = MonitorCapabilities(
-        versionCode: 9,
-        versionName: "1.7",
+        versionCode: 0,
+        versionName: "",
         jniRead: true,
         jniWrite: true,
         pqRefresh: true,
@@ -212,6 +214,8 @@ protocol MonitorSessionProtocol: Sendable {
     func rampBacklight(to value: Int, durationMs: Int) async throws
     func getSettings(_ keys: [String]) async throws -> [String: String]
     func getSettings(_ keys: [String], namespace: String) async throws -> [String: String]
+    /// 读取单个设置项（`setting.get`）。未设置时返回空字符串。
+    func getSetting(_ key: String, namespace: String) async throws -> String
     func setSetting(_ key: String, value: String) async throws
     func setSetting(_ key: String, value: String, namespace: String) async throws
     func jniBatchGet(_ keys: [String]) async throws -> [String: String]
@@ -248,6 +252,11 @@ extension MonitorSessionProtocol {
             throw MonitorSessionError.unsupportedCapability("setting.getBatch ns=\(namespace)")
         }
         return try await getSettings(keys)
+    }
+
+    func getSetting(_ key: String, namespace: String) async throws -> String {
+        let values = try await getSettings([key], namespace: namespace)
+        return values[key] ?? ""
     }
 
     func setSetting(_ key: String, value: String, namespace: String) async throws {

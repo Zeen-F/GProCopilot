@@ -214,6 +214,26 @@ actor MonitorSession: MonitorSessionProtocol {
         return Self.extractStringMap(body["values"] as? [String: Any] ?? [:])
     }
 
+    func getSetting(_ key: String, namespace: String) async throws -> String {
+        if namespace == "system" {
+            try requireCapability(\.systemSettings, name: "setting.get ns=system")
+        }
+        let body = try await sendObject(
+            "setting.get",
+            params: ["key": key, "ns": namespace],
+            timeout: 10.0)
+        if let text = body["value"] as? String {
+            return text
+        }
+        if let number = body["value"] as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "1" : "0"
+            }
+            return String(number.intValue)
+        }
+        return ""
+    }
+
     func setSetting(_ key: String, value: String) async throws {
         try await setSetting(key, value: value, namespace: "global")
     }

@@ -57,7 +57,9 @@ final class AdbProvisionerTests: XCTestCase {
         var stopped = false
         var restarted = false
 
-        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb", serverPort: "5099",
+            commandRunner: { args, _ in
             let joined = args.joined(separator: " ")
             commands.append(joined)
             if args.contains("get-state") {
@@ -89,7 +91,7 @@ final class AdbProvisionerTests: XCTestCase {
                     exitCode: 0)
             }
             return .init(output: "", exitCode: 0)
-        }
+            })
 
         let result = provisioner.pairMonitor(host: "192.0.2.42", package: AgentIdentity.package)
         let credentials = try result.get()
@@ -104,7 +106,9 @@ final class AdbProvisionerTests: XCTestCase {
 
     func testPairMonitorFailsWhenAgentRestartFails() {
         let deviceId = String(repeating: "b2", count: 16)
-        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb", serverPort: "5099",
+            commandRunner: { args, _ in
             let joined = args.joined(separator: " ")
             if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
             if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
@@ -115,7 +119,7 @@ final class AdbProvisionerTests: XCTestCase {
                 return .init(output: "Error: Not found\n", exitCode: 1)
             }
             return .init(output: "", exitCode: 0)
-        }
+            })
 
         let result = provisioner.pairMonitor(host: "192.0.2.42", package: AgentIdentity.package)
         if case .success = result {
@@ -134,14 +138,16 @@ final class AdbProvisionerTests: XCTestCase {
 
     func testUninstallAgentStopsPackageAndCleansDeviceFiles() throws {
         var commands: [String] = []
-        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb", serverPort: "5099",
+            commandRunner: { args, _ in
             let joined = args.joined(separator: " ")
             commands.append(joined)
             if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
             if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
             if joined.contains("uninstall") { return .init(output: "Success\n", exitCode: 0) }
             return .init(output: "", exitCode: 0)
-        }
+            })
 
         try provisioner.uninstallAgent(host: "192.0.2.42", package: AgentIdentity.package).get()
 
@@ -155,7 +161,9 @@ final class AdbProvisionerTests: XCTestCase {
 
     func testUninstallAgentReportsFailureWhenAdbRejects() {
         var commands: [String] = []
-        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb", serverPort: "5099",
+            commandRunner: { args, _ in
             let joined = args.joined(separator: " ")
             commands.append(joined)
             if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
@@ -164,7 +172,7 @@ final class AdbProvisionerTests: XCTestCase {
                 return .init(output: "Failure [DELETE_FAILED_INTERNAL_ERROR]\n", exitCode: 1)
             }
             return .init(output: "", exitCode: 0)
-        }
+            })
 
         if case .success = provisioner.uninstallAgent(host: "192.0.2.42") {
             XCTFail("ADB 卸载失败时应返回失败结果")
@@ -174,7 +182,9 @@ final class AdbProvisionerTests: XCTestCase {
     }
 
     func testUninstallAgentTreatsAlreadyRemovedPackageAsSuccess() throws {
-        let provisioner = AdbProvisioner(adbPath: "/nonexistent/adb", serverPort: "5099") { args, _ in
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb", serverPort: "5099",
+            commandRunner: { args, _ in
             let joined = args.joined(separator: " ")
             if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
             if joined.contains("getprop ro.product.model") { return .init(output: "MiTV-MFFU1\n", exitCode: 0) }
@@ -182,8 +192,191 @@ final class AdbProvisionerTests: XCTestCase {
                 return .init(output: "Failure [not installed for 0]\n", exitCode: 1)
             }
             return .init(output: "", exitCode: 0)
-        }
+            })
 
         try provisioner.uninstallAgent(host: "192.0.2.42").get()
+    }
+
+    // MARK: - 自动升级：ADB 连接重试与原地覆盖安装
+
+    func testConnectWithRetryAbsorbsAdbdStartupRace() {
+        let clock = AdbProvisionerTestClock()
+        var connectAttempts = 0
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { clock.sleep($0) },
+            now: { clock.now() },
+            commandRunner: { args, _ in
+                if args.first == "connect" {
+                    connectAttempts += 1
+                    if connectAttempts < 3 {
+                        return .init(output: "failed to connect: Connection refused\n", exitCode: 1)
+                    }
+                    return .init(output: "connected to 192.0.2.20:5555\n", exitCode: 0)
+                }
+                if args.contains("get-state") {
+                    return .init(output: connectAttempts < 3 ? "unknown\n" : "device\n", exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        let result = provisioner.connectWithRetry(host: "192.0.2.20")
+
+        XCTAssertTrue(result.connected)
+        XCTAssertEqual(result.attempts, 3)
+        XCTAssertEqual(result.lastState, "device")
+        XCTAssertEqual(connectAttempts, 3)
+        XCTAssertEqual(clock.sleeps, [0.45, 0.5, 0.5],
+                       "首次连接前等待约 450ms，失败后按 500ms 退避")
+    }
+
+    func testConnectWithRetryTimesOutUsingInjectedClock() {
+        let clock = AdbProvisionerTestClock()
+        var connectAttempts = 0
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { clock.sleep($0) },
+            now: { clock.now() },
+            commandRunner: { args, _ in
+                if args.first == "connect" {
+                    connectAttempts += 1
+                    return .init(output: "failed to connect: Connection refused\n", exitCode: 1)
+                }
+                if args.contains("get-state") {
+                    return .init(output: "unknown\n", exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        let result = provisioner.connectWithRetry(host: "192.0.2.20", timeout: 2.0)
+
+        XCTAssertFalse(result.connected)
+        XCTAssertGreaterThan(result.attempts, 2)
+        XCTAssertEqual(result.attempts, connectAttempts)
+        XCTAssertFalse(result.lastState.isEmpty)
+        XCTAssertEqual(clock.sleeps.first, 0.45)
+        XCTAssertGreaterThan(clock.sleeps.dropFirst().reduce(0, +), 1.5)
+    }
+
+    func testUpgradeAgentInPlaceInstallsWithRetainedCredentialsAndPermissions() throws {
+        let clock = AdbProvisionerTestClock()
+        var commands: [String] = []
+        var installPath: String?
+        let package = AgentIdentity.package
+        let portHex = String(format: "%04X", Int(AgentIdentity.port))
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { clock.sleep($0) },
+            now: { clock.now() },
+            agentApkPathProvider: { "/tmp/fake-GProCopilotAgent.apk" },
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                commands.append(joined)
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.contains("install") {
+                    if let index = args.firstIndex(of: "--no-streaming"),
+                       args.indices.contains(index + 1) {
+                        installPath = args[index + 1]
+                    }
+                    return .init(output: "Success\n", exitCode: 0)
+                }
+                if joined.contains("pm path") {
+                    return .init(output: "package:/data/app/\(package)/base.apk\n", exitCode: 0)
+                }
+                if joined.contains("dumpsys package") {
+                    return .init(output: """
+                        Package [\(package)] (123):
+                          versionCode=12
+                          android.permission.WRITE_SECURE_SETTINGS: granted=true
+                          android.permission.POST_NOTIFICATIONS: granted=true
+                        """, exitCode: 0)
+                }
+                if joined.contains("deviceidle whitelist") {
+                    return .init(output: "\(package)\n", exitCode: 0)
+                }
+                if joined.contains("am start-foreground-service") {
+                    return .init(output: "Starting service: ComponentInfo{\(package)}\n", exitCode: 0)
+                }
+                if joined.contains("pidof ") { return .init(output: "4321\n", exitCode: 0) }
+                if joined.contains("/proc/net/tcp") {
+                    return .init(
+                        output: "   6: 00000000000000000000000000000000:\(portHex) "
+                            + "00000000000000000000000000000000:0000 0A 00000000:00000000\n",
+                        exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        try provisioner.upgradeAgentInPlace(host: "192.0.2.20", package: package).get()
+
+        XCTAssertEqual(installPath, "/tmp/fake-GProCopilotAgent.apk")
+        XCTAssertTrue(commands.contains { $0.contains("install -r -d --no-streaming") })
+        XCTAssertTrue(commands.contains {
+            $0.contains("pm grant \(package) android.permission.WRITE_SECURE_SETTINGS")
+        })
+        XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") })
+        XCTAssertFalse(commands.contains {
+            $0.contains("uninstall") || $0.contains("pm clear") || $0.contains("rm -rf")
+                || $0.contains("IMPORT_PAIRING")
+        }, "原地升级不得卸载、清数据或重新配对")
+    }
+
+    func testSetAdbEnabledViaShellWritesGlobalSetting() {
+        var commands: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                commands.append(args.joined(separator: " "))
+                return .init(output: "", exitCode: 0)
+            })
+
+        XCTAssertTrue(provisioner.setAdbEnabledViaShell(host: "192.0.2.20", enabled: false))
+        XCTAssertTrue(commands.contains {
+            $0.contains("shell settings put global adb_enabled 0")
+        })
+    }
+
+    func testUpgradeAgentInPlaceFailsWithoutAdbDevice() {
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            agentApkPathProvider: { "/tmp/fake-GProCopilotAgent.apk" },
+            commandRunner: { args, _ in
+                if args.contains("get-state") { return .init(output: "offline\n", exitCode: 0) }
+                return .init(output: "", exitCode: 0)
+            })
+
+        if case .success = provisioner.upgradeAgentInPlace(host: "192.0.2.20") {
+            XCTFail("ADB 未就绪时不应执行安装")
+        }
+    }
+}
+
+private final class AdbProvisionerTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 2_000_000)
+    private var recordedSleeps: [TimeInterval] = []
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func sleep(_ interval: TimeInterval) {
+        lock.lock()
+        recordedSleeps.append(interval)
+        current = current.addingTimeInterval(interval)
+        lock.unlock()
+    }
+
+    var sleeps: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedSleeps
     }
 }

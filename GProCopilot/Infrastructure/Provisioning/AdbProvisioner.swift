@@ -20,6 +20,13 @@ enum AdbTransportFailure {
     }
 }
 
+/// 带退避重试的 `adb connect` 结果。
+struct AdbConnectRetryResult: Equatable, Sendable {
+    let connected: Bool
+    let attempts: Int
+    let lastState: String
+}
+
 /// 精简的 ADB 首次配置与发现工具。
 ///
 /// 仅用于：局域网发现探测、首次部署 Agent APK、授予权限/拉起服务、原生配对。
@@ -40,13 +47,22 @@ final class AdbProvisioner {
     private var isShuttingDown = false
     private var hasUsedAdbServer = false
     private var lastServerRestart = Date.distantPast
+    private let sleeper: (TimeInterval) -> Void
+    private let now: () -> Date
+    private let agentApkPathProvider: () -> String?
     private let commandRunner: (([String], TimeInterval) -> ProcessResult)?
 
     init(adbPath: String = AdbProvisioner.locateAdb(),
          serverPort: String = "5038",
+         sleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+         now: @escaping () -> Date = Date.init,
+         agentApkPathProvider: @escaping () -> String? = AdbProvisioner.agentApkPath,
          commandRunner: (([String], TimeInterval) -> ProcessResult)? = nil) {
         self.adbPath = adbPath
         self.serverPort = serverPort
+        self.sleeper = sleeper
+        self.now = now
+        self.agentApkPathProvider = agentApkPathProvider
         self.commandRunner = commandRunner
     }
 
@@ -191,6 +207,123 @@ final class AdbProvisioner {
                 return .failure(error)
             }
             return .success(model)
+        }
+    }
+
+    /// 带短退避重试的 `adb connect`：吸收 `adb_enabled=1` 后 `adbd` 启动竞态。
+    /// 每次尝试都校验 `get-state == device`，首次连接前等待 `initialDelay` 秒。
+    func connectWithRetry(host: String,
+                          initialDelay: TimeInterval = 0.45,
+                          retryInterval: TimeInterval = 0.5,
+                          timeout: TimeInterval = 9.0) -> AdbConnectRetryResult {
+        let target = Self.serial(forHost: host)
+        guard !target.isEmpty else {
+            return AdbConnectRetryResult(connected: false, attempts: 0, lastState: "invalid-host")
+        }
+        return withLock {
+            if initialDelay > 0 { pause(initialDelay) }
+            let deadline = now().addingTimeInterval(timeout)
+            var attempts = 0
+            var lastState = "unknown"
+            while true {
+                attempts += 1
+                let connect = run(["connect", target], timeout: 5)
+                let state = run(["-s", target, "get-state"], timeout: 2)
+                    .output.trimmingCharacters(in: .whitespacesAndNewlines)
+                if state == "device" {
+                    return AdbConnectRetryResult(connected: true, attempts: attempts, lastState: state)
+                }
+                if !state.isEmpty {
+                    lastState = state
+                } else {
+                    let output = connect.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    lastState = output.isEmpty ? "unknown" : output
+                }
+                if now() >= deadline { break }
+                pause(retryInterval)
+            }
+            return AdbConnectRetryResult(connected: false, attempts: attempts, lastState: lastState)
+        }
+    }
+
+    /// 保留凭据的原地覆盖安装：`adb install -r -d` → 恢复权限 → 启动 AgentService。
+    /// 不执行 `pm clear`、`adb uninstall` 或重新配对，`agent_token.json` 与 `device_id` 保持不变。
+    func upgradeAgentInPlace(host: String,
+                             package: String = AgentIdentity.package) -> Result<Void, Error> {
+        let target = Self.serial(forHost: host)
+        guard !target.isEmpty else {
+            return .failure(MonitorConnectionError("显示器地址为空"))
+        }
+        return withLock {
+            let state = run(["-s", target, "get-state"], timeout: 3)
+                .output.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard state == "device" else {
+                return .failure(MonitorConnectionError("ADB 未连接（\(state.isEmpty ? "unknown" : state)）"))
+            }
+            guard let apk = agentApkPathProvider() else {
+                return .failure(MonitorConnectionError("找不到内嵌的 Agent APK"))
+            }
+            let install = installAgentApk(apk, target: target)
+            guard install.ok, isPackageInstalled(package, target: target) else {
+                return .failure(MonitorConnectionError("Agent 安装失败，请检查显示器存储空间与 ADB 连接"))
+            }
+            _ = restoreAgentPermissions(package: package, target: target)
+            guard startAgentForegroundService(package: package, target: target) else {
+                return .failure(MonitorConnectionError("Agent 启动失败，请确认显示器已开机"))
+            }
+
+            var pid = packagePID(package, target: target)
+            let pidDeadline = now().addingTimeInterval(6)
+            while pid.isEmpty && now() < pidDeadline {
+                pause(0.3)
+                pid = packagePID(package, target: target)
+            }
+            guard !pid.isEmpty else {
+                return .failure(MonitorConnectionError("Agent 未能启动（未检测到进程）"))
+            }
+
+            var status = agentPermissionStatus(package: package, target: target)
+            if !AgentProvisioning.permissionsSatisfied(status) {
+                _ = restoreAgentPermissions(package: package, target: target)
+                status = agentPermissionStatus(package: package, target: target)
+            }
+            guard AgentProvisioning.permissionsSatisfied(status) else {
+                return .failure(MonitorConnectionError("Agent 权限未就绪：\(status)"))
+            }
+
+            let port = package.hasSuffix(".debug") ? 39877 : 39876
+            let listenDeadline = now().addingTimeInterval(4)
+            var listening = false
+            while now() < listenDeadline {
+                let procNet = shell("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
+                                    target: target, timeout: 5)
+                if Self.isListening(procNetTcp: procNet, port: port) {
+                    listening = true
+                    break
+                }
+                if procNet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    listening = true
+                    break
+                }
+                pause(0.15)
+            }
+            guard listening else {
+                return .failure(MonitorConnectionError("Agent 启动后未监听 TCP 端口"))
+            }
+            return .success(())
+        }
+    }
+
+    /// 兜底通过 ADB shell 写入 `global adb_enabled`，仅在 v3 会话恢复失败时使用。
+    @discardableResult
+    func setAdbEnabledViaShell(host: String, enabled: Bool) -> Bool {
+        let target = Self.serial(forHost: host)
+        guard !target.isEmpty else { return false }
+        return withLock {
+            let result = run(
+                ["-s", target, "shell", "settings put global adb_enabled \(enabled ? "1" : "0")"],
+                timeout: 10)
+            return result.exitCode == 0 && !AdbTransportFailure.matches(result.output)
         }
     }
 
@@ -631,6 +764,10 @@ final class AdbProvisioner {
     }
 
     // MARK: - 进程执行
+
+    private func pause(_ interval: TimeInterval) {
+        sleeper(interval)
+    }
 
     private func withLock<T>(_ work: () -> T) -> T {
         channelLock.lock()

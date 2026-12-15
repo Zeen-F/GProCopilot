@@ -113,6 +113,24 @@ final class MonitorSessionTests: XCTestCase {
         XCTAssertFalse(MonitorCapabilities.parse(from: ["versionCode": 12]).frontSightRefresh)
     }
 
+    func testGetSettingSendsSettingGetWithNamespaceAndParsesValue() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { cmd, _ in
+            cmd == "setting.get"
+                ? AgentCommandResult(body: ["key": "adb_enabled", "value": "1"])
+                : AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock))
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        let value = try await session.getSetting("adb_enabled", namespace: "global")
+
+        XCTAssertEqual(value, "1")
+        let params = try XCTUnwrap(mock.sentCommands.last { $0.0 == "setting.get" }?.1)
+        XCTAssertEqual(params["key"] as? String, "adb_enabled")
+        XCTAssertEqual(params["ns"] as? String, "global")
+    }
+
     func testLightCommandEncodesOptionalParametersAndColdStartTimeout() async throws {
         let mock = MockAgentClientSession()
         let session = MonitorSession(factory: MockFactory(mock))
@@ -200,6 +218,9 @@ final class MonitorSessionTests: XCTestCase {
 
     func testLightCapabilityDefaultsToSupportedAndParsesExplicitFlags() {
         XCTAssertTrue(MonitorCapabilities.parse(from: nil).colorfulLed)
+        XCTAssertEqual(MonitorCapabilities.parse(from: nil).versionCode, 0,
+                       "缺失 caps 不得伪装成有效旧版本")
+        XCTAssertEqual(MonitorCapabilities.parse(from: [:]).versionCode, 0)
         XCTAssertTrue(MonitorCapabilities.parse(from: [:]).colorfulLed)
         XCTAssertTrue(MonitorCapabilities.parse(from: ["colorfulLed": 1]).colorfulLed)
         XCTAssertTrue(MonitorCapabilities.parse(from: ["colorfulLed": true]).colorfulLed)
