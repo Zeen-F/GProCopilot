@@ -11,17 +11,24 @@ final class StatusBarController: NSObject {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private weak var state: AppState?
-    /// `openWindow` 只存在于场景树里，由主窗口内的桥接视图注入。
-    private var openWindow: ((String) -> Void)?
+    private weak var mainWindowPresenter: MainWindowPresenting?
 
     private override init() {
         super.init()
     }
 
+    init(mainWindowPresenter: MainWindowPresenting?) {
+        self.mainWindowPresenter = mainWindowPresenter
+        super.init()
+    }
+
     // MARK: - 安装
 
-    func install(state: AppState) {
+    func install(state: AppState,
+                 mainWindowPresenter: MainWindowPresenting? = nil,
+                 logger: AppLogger = .shared) {
         self.state = state
+        self.mainWindowPresenter = mainWindowPresenter ?? MainWindowController.shared
         TopCapsuleHUD.shared.statusItemFrameProvider = { [weak self] screen in
             self?.statusItemFrame(on: screen)
         }
@@ -35,10 +42,7 @@ final class StatusBarController: NSObject {
         item.button?.action = #selector(togglePanel)
         item.button?.sendAction(on: [.leftMouseDown])
         statusItem = item
-    }
-
-    func setOpenWindowAction(_ action: @escaping (String) -> Void) {
-        openWindow = action
+        logger.log(.info, module: "StatusBar", "状态栏图标已安装")
     }
 
     /// 返回本屏可见图标的屏幕坐标；多屏或隐藏菜单栏时让 HUD 回退到右上角。
@@ -67,7 +71,11 @@ final class StatusBarController: NSObject {
         guard let button = statusItem?.button, let state else { return }
         let panel = self.panel ?? StatusBarPanel()
         self.panel = panel
-        let root = AppMenuBarPanel { [weak self] in self?.openMainWindow() }
+        let root = AppMenuBarPanel(
+            onOpenMainWindow: { [weak self] in self?.openMainWindow() },
+            onOpenSettings: { [weak self] in self?.openSettings() },
+            onOpenAvailableUpdate: { [weak self] in self?.openAvailableUpdate() }
+        )
             .environmentObject(state)
             .fixedSize(horizontal: false, vertical: true)
             .background {
@@ -154,21 +162,20 @@ final class StatusBarController: NSObject {
 
     // MARK: - 主窗口
 
-    /// 只有用户明确点「打开主窗口」时才激活应用、还原并前置窗口。
+    /// 只有用户明确点「打开主窗口」/设置入口时才激活应用、还原并前置窗口。
     func openMainWindow() {
         closePanel()
-        DockVisibilityCoordinator.showDockIcon()
-        NSApp.activate(ignoringOtherApps: true)
-        if let window = Self.mainWindow() {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            openWindow?("main")
-        }
+        mainWindowPresenter?.showMainWindow()
     }
 
-    private static func mainWindow() -> NSWindow? {
-        NSApp.windows.first { $0.styleMask.contains(.titled) && !($0 is NSPanel) }
+    func openSettings() {
+        closePanel()
+        mainWindowPresenter?.showSettings()
+    }
+
+    func openAvailableUpdate() {
+        closePanel()
+        mainWindowPresenter?.showSettings()
     }
 
     // MARK: - 图标

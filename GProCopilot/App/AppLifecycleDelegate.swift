@@ -60,8 +60,16 @@ enum DockVisibilityCoordinator {
     }
 
     static func showDockIcon() {
-        guard NSApp.activationPolicy() != .regular else { return }
-        NSApp.setActivationPolicy(.regular)
+        setActivationPolicy(.regular)
+    }
+
+    static func hideDockIcon() {
+        setActivationPolicy(.accessory)
+    }
+
+    private static func setActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
+        guard NSApp.activationPolicy() != policy else { return }
+        NSApp.setActivationPolicy(policy)
     }
 
     private static func hasVisibleMainWindow() -> Bool {
@@ -72,8 +80,7 @@ enum DockVisibilityCoordinator {
 
     static func refresh() {
         let desired: NSApplication.ActivationPolicy = hasVisibleMainWindow() ? .regular : .accessory
-        guard NSApp.activationPolicy() != desired else { return }
-        NSApp.setActivationPolicy(desired)
+        setActivationPolicy(desired)
     }
 }
 
@@ -123,24 +130,129 @@ final class MainWindowCloseDelegate: NSObject, NSWindowDelegate {
     }
 }
 
-/// 应用生命周期代理：指定应用图标、应用初始外观、管理 Dock 显隐与主窗口关闭行为。
+@MainActor
+struct AppLifecycleEnvironment {
+    var makeState: @MainActor () -> AppState
+    var mainWindowPresenter: MainWindowPresenting
+    var installStatusBar: @MainActor (AppState, MainWindowPresenting, AppLogger) -> Void
+    var resolveLaunchMode: @MainActor () -> AppLaunchMode
+    var applyAppIcon: @MainActor () -> Void
+    var applyAppearance: @MainActor () -> Void
+    var startDockMonitoring: @MainActor () -> Void
+    var setDockVisible: @MainActor (Bool) -> Void
+    var blocksInTestHost: Bool
+
+    static func production() -> AppLifecycleEnvironment {
+        AppLifecycleEnvironment(
+            makeState: { AppState() },
+            mainWindowPresenter: MainWindowController.shared,
+            installStatusBar: { state, presenter, logger in
+                StatusBarController.shared.install(state: state,
+                                                   mainWindowPresenter: presenter,
+                                                   logger: logger)
+            },
+            resolveLaunchMode: { AppLaunchModeResolver.current() },
+            applyAppIcon: {
+                if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                   let icon = NSImage(contentsOf: url) {
+                    NSApp.applicationIconImage = icon
+                }
+            },
+            applyAppearance: { AppAppearance.applyCurrent() },
+            startDockMonitoring: { DockVisibilityCoordinator.startMonitoring() },
+            setDockVisible: { visible in
+                if visible {
+                    DockVisibilityCoordinator.showDockIcon()
+                } else {
+                    DockVisibilityCoordinator.hideDockIcon()
+                }
+            },
+            blocksInTestHost: true
+        )
+    }
+}
+
+/// 应用生命周期代理：应用启动即初始化状态栏、主窗口托管与登录自启分流。
+@MainActor
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     private(set) static weak var shared: AppLifecycleDelegate?
 
     private(set) var isTerminating = false
     private var closeDelegates: [ObjectIdentifier: MainWindowCloseDelegate] = [:]
+    private(set) var appState: AppState?
+    private let environment: AppLifecycleEnvironment
+    private var didFinishLaunching = false
+    private var capturedLaunchMode: AppLaunchMode?
+
+    override init() {
+        self.environment = .production()
+        super.init()
+        Self.shared = self
+    }
+
+    init(environment: AppLifecycleEnvironment) {
+        self.environment = environment
+        super.init()
+        Self.shared = self
+    }
+
+    func configure(state: AppState) {
+        appState = state
+        environment.mainWindowPresenter.configure(state: state)
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        capturedLaunchMode = environment.resolveLaunchMode()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let icon = NSImage(contentsOf: url) {
-            NSApp.applicationIconImage = icon
+        didFinishLaunching = true
+        guard !(environment.blocksInTestHost && Self.isRunningTests) else { return }
+
+        environment.applyAppIcon()
+        environment.applyAppearance()
+        environment.startDockMonitoring()
+        if !Self.isRunningTests {
+            NSApp.mainMenu = AppMainMenu.make(
+                settingsTarget: self,
+                settingsAction: #selector(openSettingsMenuItem(_:))
+            )
         }
 
-        AppAppearance.applyCurrent()
-        Task { @MainActor in
-            DockVisibilityCoordinator.startMonitoring()
+        if appState == nil {
+            configure(state: environment.makeState())
         }
+        guard let state = appState else { return }
+        environment.installStatusBar(state, environment.mainWindowPresenter, state.logger)
+        presentLaunchUI(for: capturedLaunchMode ?? environment.resolveLaunchMode(), state: state)
+    }
+
+    func openSettings() {
+        environment.mainWindowPresenter.showSettings()
+    }
+
+    @objc func openSettingsMenuItem(_ sender: Any?) {
+        openSettings()
+    }
+
+    private func presentLaunchUI(for mode: AppLaunchMode, state: AppState) {
+        switch mode {
+        case .loginItem:
+            environment.setDockVisible(false)
+            state.logger.log(.info, module: "App", "检测到登录自启，静默驻留菜单栏")
+        case .manual:
+            state.logger.log(.info, module: "App", "手动启动，打开主窗口")
+            environment.mainWindowPresenter.showMainWindow()
+        }
+    }
+
+    private static var isRunningTests: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil
+            || NSClassFromString("XCTestCase") != nil
     }
 
     func attachCloseDelegateIfNeeded(to window: NSWindow, onBeforeHide: @escaping (NSWindow) -> Void) {
@@ -175,7 +287,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            Task { @MainActor in StatusBarController.shared.openMainWindow() }
+            environment.mainWindowPresenter.showMainWindow()
             return false
         }
         return true

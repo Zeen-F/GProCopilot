@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 /// 主窗口的尺寸策略：启动尺寸、最小尺寸、历史 frame 恢复与屏幕边界修正。
 ///
@@ -95,8 +94,10 @@ final class MainWindowFrameController {
         applyInitialFrame(to: window)
         updateMinimumSize(for: window)
         installObservers(for: window)
-        AppLifecycleDelegate.shared?.attachCloseDelegateIfNeeded(to: window) { [weak self] target in
-            self?.saveNow(target)
+        MainActor.assumeIsolated {
+            AppLifecycleDelegate.shared?.attachCloseDelegateIfNeeded(to: window) { [weak self] target in
+                self?.saveNow(target)
+            }
         }
     }
 
@@ -184,7 +185,9 @@ final class MainWindowFrameController {
         ) { [weak self] _ in
             guard let self else { return }
             self.saveNow(window)
-            AppLifecycleDelegate.shared?.detachCloseDelegate(for: window)
+            MainActor.assumeIsolated {
+                AppLifecycleDelegate.shared?.detachCloseDelegate(for: window)
+            }
             for token in self.observers.removeValue(forKey: id) ?? [] {
                 center.removeObserver(token)
             }
@@ -244,28 +247,5 @@ final class MainWindowFrameController {
         }
         guard let best, best.area >= Self.minimumRestorableIntersection else { return nil }
         return best.screen
-    }
-}
-
-/// 把主窗口暴露给 `MainWindowFrameController` 的桥接视图。
-struct MainWindowFrameConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        WindowProbeView()
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        (nsView as? WindowProbeView)?.configureIfNeeded()
-    }
-
-    private final class WindowProbeView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            configureIfNeeded()
-        }
-
-        func configureIfNeeded() {
-            guard let window else { return }
-            MainWindowFrameController.shared.configureIfNeeded(window)
-        }
     }
 }

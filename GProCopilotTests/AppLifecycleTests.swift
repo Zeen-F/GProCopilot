@@ -1,0 +1,374 @@
+import AppKit
+import Carbon
+import XCTest
+@testable import GProCopilot
+
+private final class LaunchTestPresenter: MainWindowPresenting {
+    private(set) var configuredStates: [AppState] = []
+    private(set) var showMainWindowCalls = 0
+    private(set) var showSettingsCalls = 0
+
+    func configure(state: AppState) {
+        configuredStates.append(state)
+    }
+
+    func showMainWindow() {
+        showMainWindowCalls += 1
+    }
+
+    func showSettings() {
+        showSettingsCalls += 1
+    }
+}
+
+@MainActor
+final class AppLifecycleTests: XCTestCase {
+    private func makeDefaults() -> UserDefaults {
+        let suite = "AppLifecycleTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private func makeLogger() throws -> (AppLogger, URL) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return (AppLogger(directory: directory), directory)
+    }
+
+    private func makeState(defaults: UserDefaults, logger: AppLogger) -> AppState {
+        AppState(session: RecordingMonitorSession(), defaults: defaults, logger: logger)
+    }
+
+    private func makeEnvironment(state: AppState,
+                                 presenter: LaunchTestPresenter,
+                                 mode: AppLaunchMode,
+                                 installed: @escaping @MainActor (AppState) -> Void = { _ in },
+                                 dockVisibility: @escaping @MainActor (Bool) -> Void = { _ in })
+        -> AppLifecycleEnvironment {
+        AppLifecycleEnvironment(
+            makeState: { state },
+            mainWindowPresenter: presenter,
+            installStatusBar: { installedState, _, _ in installed(installedState) },
+            resolveLaunchMode: { mode },
+            applyAppIcon: {},
+            applyAppearance: {},
+            startDockMonitoring: {},
+            setDockVisible: { dockVisibility($0) },
+            blocksInTestHost: false
+        )
+    }
+
+    private func logText(_ logger: AppLogger, directory: URL) throws -> String {
+        let export = directory.appendingPathComponent("export.txt")
+        try logger.exportLog(to: export)
+        return try String(contentsOf: export, encoding: .utf8)
+    }
+
+    func testZeroWindowLoginLaunchInitializesStatusBarWithoutShowingWindow() throws {
+        let defaults = makeDefaults()
+        let (logger, logDirectory) = try makeLogger()
+        let state = makeState(defaults: defaults, logger: logger)
+        let presenter = LaunchTestPresenter()
+        var installedStates: [AppState] = []
+        var dockVisibility: [Bool] = []
+        let environment = makeEnvironment(
+            state: state,
+            presenter: presenter,
+            mode: .loginItem,
+            installed: { installedStates.append($0) },
+            dockVisibility: { dockVisibility.append($0) }
+        )
+        let delegate = AppLifecycleDelegate(environment: environment)
+
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        XCTAssertEqual(presenter.configuredStates.count, 1)
+        XCTAssertTrue(presenter.configuredStates.first === state)
+        XCTAssertEqual(presenter.showMainWindowCalls, 0, "登录自启不应弹出主窗口")
+        XCTAssertEqual(installedStates.count, 1, "状态栏安装不依赖视图挂载")
+        XCTAssertTrue(installedStates.first === state)
+        XCTAssertEqual(dockVisibility, [false])
+
+        let log = try logText(logger, directory: logDirectory)
+        XCTAssertTrue(log.contains("检测到登录自启，静默驻留菜单栏"))
+        XCTAssertFalse(log.contains("手动启动，打开主窗口"))
+    }
+
+    func testManualLaunchShowsMainWindow() throws {
+        let defaults = makeDefaults()
+        let (logger, logDirectory) = try makeLogger()
+        let state = makeState(defaults: defaults, logger: logger)
+        let presenter = LaunchTestPresenter()
+        var installedStates: [AppState] = []
+        var dockVisibility: [Bool] = []
+        let environment = makeEnvironment(
+            state: state,
+            presenter: presenter,
+            mode: .manual,
+            installed: { installedStates.append($0) },
+            dockVisibility: { dockVisibility.append($0) }
+        )
+        let delegate = AppLifecycleDelegate(environment: environment)
+
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+        XCTAssertEqual(installedStates.count, 1)
+        XCTAssertTrue(dockVisibility.isEmpty, "手动启动由 MainWindowController 负责置前与 Dock 显示")
+
+        let log = try logText(logger, directory: logDirectory)
+        XCTAssertTrue(log.contains("手动启动，打开主窗口"))
+        XCTAssertFalse(log.contains("检测到登录自启，静默驻留菜单栏"))
+    }
+
+    func testTestHostIsolationSkipsRealStartupSideEffects() throws {
+        let defaults = makeDefaults()
+        let (logger, _) = try makeLogger()
+        let state = makeState(defaults: defaults, logger: logger)
+        let presenter = LaunchTestPresenter()
+        var makeStateCalls = 0
+        var installCalls = 0
+        var iconCalls = 0
+        var appearanceCalls = 0
+        var dockMonitoringCalls = 0
+        var dockVisibilityCalls = 0
+        var resolveCalls = 0
+        let environment = AppLifecycleEnvironment(
+            makeState: {
+                makeStateCalls += 1
+                return state
+            },
+            mainWindowPresenter: presenter,
+            installStatusBar: { _, _, _ in installCalls += 1 },
+            resolveLaunchMode: {
+                resolveCalls += 1
+                return .manual
+            },
+            applyAppIcon: { iconCalls += 1 },
+            applyAppearance: { appearanceCalls += 1 },
+            startDockMonitoring: { dockMonitoringCalls += 1 },
+            setDockVisible: { _ in dockVisibilityCalls += 1 },
+            blocksInTestHost: true
+        )
+        let delegate = AppLifecycleDelegate(environment: environment)
+
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        XCTAssertEqual(makeStateCalls, 0)
+        XCTAssertEqual(installCalls, 0)
+        XCTAssertEqual(iconCalls, 0)
+        XCTAssertEqual(appearanceCalls, 0)
+        XCTAssertEqual(dockMonitoringCalls, 0)
+        XCTAssertEqual(dockVisibilityCalls, 0)
+        XCTAssertEqual(resolveCalls, 0)
+        XCTAssertEqual(presenter.configuredStates.count, 0)
+        XCTAssertEqual(presenter.showMainWindowCalls, 0)
+    }
+
+    func testReopenWithoutVisibleWindowsShowsMainWindow() {
+        let presenter = LaunchTestPresenter()
+        let environment = AppLifecycleEnvironment(
+            makeState: { fatalError("won't create state") },
+            mainWindowPresenter: presenter,
+            installStatusBar: { _, _, _ in },
+            resolveLaunchMode: { .manual },
+            applyAppIcon: {},
+            applyAppearance: {},
+            startDockMonitoring: {},
+            setDockVisible: { _ in },
+            blocksInTestHost: false
+        )
+        let delegate = AppLifecycleDelegate(environment: environment)
+        let app = NSApplication.shared
+
+        XCTAssertFalse(delegate.applicationShouldHandleReopen(app, hasVisibleWindows: false))
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+        XCTAssertTrue(delegate.applicationShouldHandleReopen(app, hasVisibleWindows: true))
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+    }
+
+    func testMainWindowControllerRoutesShowAndSettings() {
+        let defaults = makeDefaults()
+        let (logger, _) = try! makeLogger()
+        let state = makeState(defaults: defaults, logger: logger)
+        var dockVisibility: [Bool] = []
+        var activations = 0
+        var presented: [AppState] = []
+        let controller = MainWindowController(
+            activateApplication: { activations += 1 },
+            setDockVisible: { dockVisibility.append($0) },
+            presenterOverride: { presented.append($0) }
+        )
+        controller.configure(state: state)
+
+        controller.showMainWindow()
+        XCTAssertEqual(dockVisibility, [true])
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertTrue(presented.first === state)
+
+        controller.showSettings()
+        XCTAssertEqual(state.requestedNativePage, .settings)
+        XCTAssertEqual(dockVisibility, [true, true])
+        XCTAssertEqual(activations, 2)
+        XCTAssertEqual(presented.count, 2)
+    }
+
+    func testStatusBarRoutesMainWindowSettingsAndAvailableUpdate() {
+        let presenter = LaunchTestPresenter()
+        let controller = StatusBarController(mainWindowPresenter: presenter)
+
+        controller.openMainWindow()
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+        XCTAssertEqual(presenter.showSettingsCalls, 0)
+
+        controller.openSettings()
+        XCTAssertEqual(presenter.showSettingsCalls, 1)
+
+        controller.openAvailableUpdate()
+        XCTAssertEqual(presenter.showSettingsCalls, 2)
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+    }
+
+    func testDelegateOpenSettingsRoutesToMainWindowPresenter() {
+        let presenter = LaunchTestPresenter()
+        let environment = AppLifecycleEnvironment(
+            makeState: { fatalError("won't create state") },
+            mainWindowPresenter: presenter,
+            installStatusBar: { _, _, _ in },
+            resolveLaunchMode: { .manual },
+            applyAppIcon: {},
+            applyAppearance: {},
+            startDockMonitoring: {},
+            setDockVisible: { _ in },
+            blocksInTestHost: false
+        )
+        let delegate = AppLifecycleDelegate(environment: environment)
+
+        delegate.openSettings()
+        XCTAssertEqual(presenter.showSettingsCalls, 1)
+        XCTAssertEqual(presenter.showMainWindowCalls, 0)
+
+        delegate.openSettingsMenuItem(nil)
+        XCTAssertEqual(presenter.showSettingsCalls, 2)
+    }
+
+    func testAppMainMenuBuildsSettingsEntryWithTargetAndCommandShortcut() {
+        let target = NSObject()
+        let action = #selector(AppLifecycleDelegate.openSettingsMenuItem(_:))
+        let menu = AppMainMenu.make(settingsTarget: target, settingsAction: action)
+
+        XCTAssertEqual(menu.items.map(\.title), ["GPro Copilot", "编辑", "窗口"])
+        let appMenu = try! XCTUnwrap(menu.items[0].submenu)
+        let settings = try! XCTUnwrap(appMenu.items.first { $0.keyEquivalent == "," })
+        XCTAssertEqual(settings.title, "设置…")
+        XCTAssertEqual(settings.keyEquivalentModifierMask, [.command])
+        XCTAssertTrue(settings.target === target)
+        XCTAssertEqual(settings.action, action)
+
+        let about = try! XCTUnwrap(appMenu.items.first { $0.title == "关于 GPro Copilot" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(about.action)),
+                       "orderFrontStandardAboutPanel:")
+        let hide = try! XCTUnwrap(appMenu.items.first { $0.title == "隐藏 GPro Copilot" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(hide.action)), "hide:")
+        XCTAssertEqual(hide.keyEquivalent, "h")
+        XCTAssertEqual(hide.keyEquivalentModifierMask, [.command])
+        let hideOthers = try! XCTUnwrap(appMenu.items.first { $0.title == "隐藏其他" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(hideOthers.action)),
+                       "hideOtherApplications:")
+        XCTAssertEqual(hideOthers.keyEquivalentModifierMask, [.command, .option])
+        let showAll = try! XCTUnwrap(appMenu.items.first { $0.title == "全部显示" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(showAll.action)),
+                       "unhideAllApplications:")
+        let quit = try! XCTUnwrap(appMenu.items.first { $0.title == "退出 GPro Copilot" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(quit.action)), "terminate:")
+        XCTAssertEqual(quit.keyEquivalent, "q")
+        XCTAssertEqual(quit.keyEquivalentModifierMask, [.command])
+    }
+
+    func testAppMainMenuProvidesStandardEditShortcuts() {
+        let menu = AppMainMenu.make(settingsTarget: nil,
+                                    settingsAction: NSSelectorFromString("openSettings:"))
+        let edit = try! XCTUnwrap(menu.items.first { $0.title == "编辑" }?.submenu)
+
+        let expected: [(String, String, String, NSEvent.ModifierFlags)] = [
+            ("撤销", "undo:", "z", [.command]),
+            ("重做", "redo:", "z", [.command, .shift]),
+            ("剪切", "cut:", "x", [.command]),
+            ("拷贝", "copy:", "c", [.command]),
+            ("粘贴", "paste:", "v", [.command]),
+            ("全选", "selectAll:", "a", [.command])
+        ]
+        for (title, selector, key, modifiers) in expected {
+            let item = try! XCTUnwrap(edit.items.first { $0.title == title }, "缺少 \(title)")
+            XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(item.action)), selector)
+            XCTAssertEqual(item.keyEquivalent, key)
+            XCTAssertEqual(item.keyEquivalentModifierMask, modifiers)
+        }
+        XCTAssertTrue(edit.items.contains { $0.isSeparatorItem })
+    }
+
+    func testAppMainMenuProvidesStandardWindowShortcuts() {
+        let menu = AppMainMenu.make(settingsTarget: nil,
+                                    settingsAction: NSSelectorFromString("openSettings:"))
+        let window = try! XCTUnwrap(menu.items.first { $0.title == "窗口" }?.submenu)
+
+        let close = try! XCTUnwrap(window.items.first { $0.title == "关闭" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(close.action)), "performClose:")
+        XCTAssertEqual(close.keyEquivalent, "w")
+        XCTAssertEqual(close.keyEquivalentModifierMask, [.command])
+
+        let minimize = try! XCTUnwrap(window.items.first { $0.title == "最小化" })
+        XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(minimize.action)), "performMiniaturize:")
+        XCTAssertEqual(minimize.keyEquivalent, "m")
+        XCTAssertEqual(minimize.keyEquivalentModifierMask, [.command])
+    }
+
+    // MARK: - AppLaunchModeResolver
+
+    func testLaunchModeResolvesLoginItemAppleEvent() {
+        let loginEvent = AppLaunchEvent(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            launchedAsLoginItem: true
+        )
+        XCTAssertEqual(AppLaunchModeResolver.resolve(event: loginEvent, arguments: ["GPro"]),
+                       .loginItem)
+
+        let normalEvent = AppLaunchEvent(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            launchedAsLoginItem: false
+        )
+        XCTAssertEqual(AppLaunchModeResolver.resolve(event: normalEvent, arguments: ["GPro"]),
+                       .manual)
+        XCTAssertEqual(AppLaunchModeResolver.resolve(event: nil, arguments: ["GPro"]), .manual)
+    }
+
+    func testLaunchModeRejectsUnrelatedEventAndAcceptsArgumentFallback() {
+        let unrelated = AppLaunchEvent(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            launchedAsLoginItem: true
+        )
+        let wrongClass = AppLaunchEvent(
+            eventClass: AEEventClass(0x646F6375),
+            eventID: AEEventID(kAEOpenApplication),
+            launchedAsLoginItem: true
+        )
+        XCTAssertEqual(AppLaunchModeResolver.resolve(event: wrongClass, arguments: []), .manual)
+        XCTAssertEqual(AppLaunchModeResolver.resolve(event: unrelated, arguments: []), .loginItem)
+
+        XCTAssertEqual(
+            AppLaunchModeResolver.resolve(event: nil,
+                                          arguments: ["GPro", AppLaunchModeResolver.loginItemArgument]),
+            .loginItem
+        )
+        XCTAssertEqual(
+            AppLaunchModeResolver.current(arguments: [AppLaunchModeResolver.loginItemArgument]),
+            .loginItem
+        )
+    }
+}

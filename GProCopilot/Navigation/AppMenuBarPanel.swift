@@ -10,6 +10,8 @@ struct AppMenuBarPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     /// 非激活 NSPanel 不在场景树中，由 StatusBarController 注入窗口操作。
     let onOpenMainWindow: () -> Void
+    var onOpenSettings: (() -> Void)? = nil
+    var onOpenAvailableUpdate: (() -> Void)? = nil
     /// 切源完成前不把目标源标成已选。
     @State private var selectedSourceValue: Int?
 
@@ -379,8 +381,12 @@ struct AppMenuBarPanel: View {
     }
 
     private func openDeviceSettings() {
-        state.navigate(to: .settings)
-        onOpenMainWindow()
+        if let onOpenSettings {
+            onOpenSettings()
+        } else {
+            state.navigate(to: .settings)
+            onOpenMainWindow()
+        }
     }
 
     private func refreshControls() {
