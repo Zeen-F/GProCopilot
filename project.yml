@@ -30,13 +30,10 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           "$SRCROOT/Scripts/fetch_adb.sh"
-      - name: Package agent APK
+      - name: Fetch verified agent runtime
         basedOnDependencyAnalysis: false
         script: |
-          case "$CONFIGURATION" in
-            Release) "$SRCROOT/Scripts/build_agent.sh" release ;;
-            *)       "$SRCROOT/Scripts/build_agent.sh" debug ;;
-          esac
+          "$SRCROOT/Scripts/fetch_agent.sh"
     postBuildScripts:
       - name: Embed verified runtime
         basedOnDependencyAnalysis: false

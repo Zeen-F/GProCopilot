@@ -1,29 +1,64 @@
 #!/bin/bash
-# 复制当前配置的已验证运行时，供 Xcode 随后统一签名 App bundle。
+# 校验锁定 Agent 运行时并复制到目标 bundle，供 Xcode 随后统一签名。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+fail() { printf 'embed_runtime: %s\n' "$*" >&2; exit 1; }
+
 case "${1:-}" in
-    Debug) MODE=debug; INPUT="$ROOT/.build/agent-runtime/debug" ;;
-    Release) MODE=release; INPUT="$ROOT/Resources/release_runtime" ;;
-    *) printf '%s\n' 'embed_runtime: expected Debug|Release and destination' >&2; exit 1 ;;
+    Debug|Release) ;;
+    *) fail 'expected Debug|Release and destination' ;;
 esac
 DEST="${2:?bundle runtime destination required}"
-"$ROOT/Scripts/verify_agent.sh" "$MODE" "$INPUT"
+
+INPUT="${GPRO_AGENT_RUNTIME_DIR:-$ROOT/.build/agent-runtime}"
+case "$INPUT" in /*) ;; *) INPUT="$ROOT/$INPUT" ;; esac
+LOCK="$ROOT/Resources/agent_release.lock"
+[ -f "$LOCK" ] || fail "missing lock file: $LOCK"
+lock_value() {
+    sed -n "s/^$1=//p" "$LOCK" | tr -d '[:space:]'
+}
+AGENT_VERSION_CODE="$(lock_value AGENT_VERSION_CODE)"
+AGENT_APK_SHA256="$(lock_value AGENT_APK_SHA256)"
+[[ "$AGENT_VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || fail "invalid AGENT_VERSION_CODE in lock file: $AGENT_VERSION_CODE"
+[[ "$AGENT_APK_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || fail 'invalid AGENT_APK_SHA256 in lock file'
+AGENT_APK_SHA256="$(printf '%s' "$AGENT_APK_SHA256" | tr 'A-F' 'a-f')"
+
+runtime_valid() {
+    local apk="$INPUT/GProCopilotAgent.apk"
+    local version="$INPUT/agent_version.txt"
+    [ -s "$apk" ] && [ -f "$version" ] || return 1
+    [ "$(tr -d '[:space:]' < "$version")" = "$AGENT_VERSION_CODE" ] || return 1
+    local actual
+    actual="$(shasum -a 256 "$apk" | awk '{print $1}' | tr 'A-F' 'a-f')"
+    [ "$actual" = "$AGENT_APK_SHA256" ]
+}
+
+if ! runtime_valid; then
+    GPRO_AGENT_RUNTIME_DIR="$INPUT" "$ROOT/Scripts/fetch_agent.sh"
+fi
+runtime_valid || fail 'runtime does not match Resources/agent_release.lock after fetch'
+
 [ -s "$ROOT/Resources/runtime/adb" ] && [ -x "$ROOT/Resources/runtime/adb" ] || {
-    printf '%s\n' 'embed_runtime: bundled adb missing or not executable' >&2; exit 1;
+    fail 'bundled adb missing or not executable';
 }
 [ -s "$ROOT/Resources/runtime/adb-NOTICE.txt" ] || {
-    printf '%s\n' 'embed_runtime: adb license notice missing' >&2; exit 1;
+    fail 'adb license notice missing';
 }
+
+runtime_valid || fail 'runtime changed before embedding'
 mkdir -p "$DEST"
 cp "$ROOT/Resources/runtime/adb-NOTICE.txt" "$DEST/adb-NOTICE.txt"
 cp "$INPUT/GProCopilotAgent.apk" "$DEST/GProCopilotAgent.apk"
 cp "$INPUT/agent_version.txt" "$DEST/agent_version.txt"
+[ "$(shasum -a 256 "$DEST/GProCopilotAgent.apk" | awk '{print $1}' | tr 'A-F' 'a-f')" = "$AGENT_APK_SHA256" ] || \
+    fail 'embedded APK does not match lock SHA-256'
+[ "$(tr -d '[:space:]' < "$DEST/agent_version.txt")" = "$AGENT_VERSION_CODE" ] || \
+    fail 'embedded version does not match lock file'
 cp "$ROOT/Resources/runtime/adb" "$DEST/adb"
 chmod +x "$DEST/adb"
 for FILE in LICENSE THIRD_PARTY_NOTICES.md; do
     [ -s "$ROOT/$FILE" ] || {
-        printf 'embed_runtime: %s missing from distribution\n' "$FILE" >&2; exit 1;
+        fail "$FILE missing from distribution";
     }
     cp "$ROOT/$FILE" "$(dirname "$DEST")/$FILE"
 done

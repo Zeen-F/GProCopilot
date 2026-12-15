@@ -76,7 +76,7 @@ final class AdbProvisioner {
             return url.path
         }
         #if DEBUG
-        let directory = filename == "adb" ? "Resources/runtime" : ".build/agent-runtime/debug"
+        let directory = filename == "adb" ? "Resources/runtime" : ".build/agent-runtime"
         let dev = repoRootURL().appendingPathComponent("\(directory)/\(filename)")
         return FileManager.default.fileExists(atPath: dev.path) ? dev.path : nil
         #else
@@ -605,7 +605,7 @@ final class AdbProvisioner {
         guard !packagePID(package, target: target).isEmpty else {
             return false
         }
-        let port = package.hasSuffix(".debug") ? 39877 : 39876
+        let port = Int(AgentIdentity.port)
         let listenDeadline = Date().addingTimeInterval(4)
         while Date() < listenDeadline {
             let procNet = shell("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null", target: target, timeout: 5)

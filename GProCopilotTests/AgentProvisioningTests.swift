@@ -5,6 +5,12 @@ import XCTest
 /// Agent 启动前置：已在线 → 什么都不做；未安装 → 安装；已安装未运行 → 拉起；
 /// 只有 ADB 和 APK 都不可用时才放弃。日常重连不使用 ADB。
 final class AgentProvisioningTests: XCTestCase {
+    func testIdentityUsesLockedReleasePackageAndPort() {
+        XCTAssertEqual(AgentIdentity.package, "com.silencelee.agent")
+        XCTAssertEqual(AgentIdentity.port, 39876)
+        XCTAssertEqual(AgentProvisioning.package, "com.silencelee.agent")
+    }
+
     func testReadyAgentDoesNothing() {
         XCTAssertEqual(
             AgentProvisioning.plan(adbConnected: true, tcpReady: true,

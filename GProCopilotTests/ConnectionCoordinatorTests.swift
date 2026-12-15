@@ -159,13 +159,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
 
         let calls = await session.connectCalls
         XCTAssertNil(coord.setupError)
-        #if DEBUG
-        XCTAssertEqual(calls.first?.0.port, 39877)
-        XCTAssertEqual(coord.savedMonitor?.port, 39877)
-        #else
         XCTAssertEqual(calls.first?.0.port, 39876)
         XCTAssertEqual(coord.savedMonitor?.port, 39876)
-        #endif
     }
 
     func testSetupPairsWithBuildPackageNotProvisionedModel() async throws {
@@ -185,13 +180,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
         await coord.setupMonitor(MonitorCandidate(
             host: "192.0.2.43", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
 
-        #if DEBUG
-        XCTAssertEqual(calls.values, ["com.silencelee.agent.debug"])
-        XCTAssertEqual(coord.savedMonitor?.packageName, "com.silencelee.agent.debug")
-        #else
         XCTAssertEqual(calls.values, ["com.silencelee.agent"])
         XCTAssertEqual(coord.savedMonitor?.packageName, "com.silencelee.agent")
-        #endif
         XCTAssertNil(coord.setupError)
     }
 

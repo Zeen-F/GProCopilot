@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise runtime validation against controlled Android tool boundaries (no keys)."""
-import base64
+"""Exercise lock-file fetching and runtime embedding without network or keys."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -9,246 +9,254 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENT_SECRETS = ("AGENT_KEYSTORE_P12_BASE64", "AGENT_KEYSTORE_PASSWORD", "AGENT_KEY_ALIAS")
 
 
-class RuntimeValidationTests(unittest.TestCase):
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class RuntimeTests(unittest.TestCase):
+    APK = b"verified signed release agent fixture\n"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.cwd = self.root / "unrelated-cwd"
+        self.cwd.mkdir()
         (self.root / "Scripts").mkdir()
-        for name in ("verify_agent.sh", "android_sdk.sh", "embed_runtime.sh", "fetch_adb.sh",
-                     "build_agent.sh", "prepare_agent_release.sh"):
+        for name in ("fetch_agent.sh", "embed_runtime.sh", "fetch_adb.sh"):
             source = ROOT / "Scripts" / name
             if source.exists():
-                shutil.copy2(source, self.root / "Scripts" / name)
-        (self.root / "tools/device_agent").mkdir(parents=True)
-        (self.root / "tools/device_agent/version.properties").write_text("VERSION_CODE=11\nVERSION_NAME=1.9\n")
-        (self.root / "Scripts/release-cert-sha256.txt").write_text("a" * 64 + "\n")
-        self.runtime = self.root / "Resources/release_runtime"
-        self.runtime.mkdir(parents=True)
-        (self.runtime / "GProCopilotAgent.apk").write_bytes(b"controlled APK input")
-        (self.runtime / "agent_version.txt").write_text("11\n")
-        self.fake_build = self.root / "tools/device_agent/build.sh"
-        self.fake_build.write_text('''#!/bin/bash
+                target = self.root / "Scripts" / name
+                shutil.copy2(source, target)
+                target.chmod(0o755)
+        (self.root / "Resources").mkdir()
+        self.lock = self.root / "Resources/agent_release.lock"
+        self.apk_sha = sha256(self.APK)
+        self.write_lock()
+
+        self.source = self.root / "source-agent.apk"
+        self.source.write_bytes(self.APK)
+        self.runtime = self.root / ".build/agent-runtime"
+        self.curl_log = self.root / "curl.log"
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.fake_curl = self.bin / "curl"
+        self.fake_curl.write_text('''#!/bin/bash
 set -euo pipefail
-args="$*"
+printf '%s\\n' "$*" >> "${CURL_LOG:-/dev/null}"
 out=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --variant) [ "${2:-}" = release ]; shift 2 ;;
-        --output) out="${2:-}"; shift 2 ;;
-        *) exit 2 ;;
+        -o) out="${2:-}"; shift 2 ;;
+        *) shift ;;
     esac
 done
+[ -n "${GPRO_FAKE_CURL_SOURCE:-}" ] || exit 97
 [ -n "$out" ] || exit 2
-[ "${FAKE_BUILD_FAIL:-0}" = 1 ] && exit 9
-[ -s "${GPRO_RELEASE_KEYSTORE:-}" ] || exit 3
-[ -n "${GPRO_RELEASE_KEY_ALIAS:-}" ] || exit 3
-[ -s "${GPRO_RELEASE_KEYSTORE_PASS_FILE:-}" ] || exit 3
-[ "$(stat -f '%Lp' "$GPRO_RELEASE_KEYSTORE_PASS_FILE")" = 600 ] || exit 4
-[ -z "${AGENT_KEYSTORE_PASSWORD:-}" ] || exit 6
-[ -z "${AGENT_KEYSTORE_P12_BASE64:-}" ] || exit 6
-if [ -n "${AGENT_TEST_PASSWORD:-}" ]; then
-    case "$args" in *"$AGENT_TEST_PASSWORD"*) exit 5 ;; esac
-fi
-mkdir -p "$out"
-printf 'controlled APK input' > "$out/GProCopilotAgent.apk"
-printf '%s\\n' "$args" > "$out/build-args.txt"
-printf '%s\\n' "$GPRO_RELEASE_KEY_ALIAS" > "$out/build-alias.txt"
+cp "$GPRO_FAKE_CURL_SOURCE" "$out"
 ''')
-        self.fake_build.chmod(0o755)
-        self.sdk = self.root / "sdk"
-        (self.sdk / "platforms/android-34").mkdir(parents=True)
-        (self.sdk / "platforms/android-34/android.jar").touch()
-        tools = self.sdk / "build-tools/34.0.0"
-        tools.mkdir(parents=True)
-        (tools / "aapt2").write_text('#!/bin/bash\nprintf "%s\\n" "$BADGING"\n')
-        (tools / "apksigner").write_text(
-            '#!/bin/bash\n[ "${SIGNATURE_VALID:-yes}" = yes ] || exit 1\n'
-            'printf "Signer #1 certificate SHA-256 digest: %s\\n" "$CERT"\n'
-            'printf "Signer #1 certificate DN: %s\\n" "$DN"\n')
-        for tool in tools.iterdir():
-            tool.chmod(0o755)
-        self.env = dict(os.environ, ANDROID_HOME=str(self.sdk), ANDROID_SDK_ROOT=str(self.sdk),
-                        BADGING="package: name='com.silencelee.agent' versionCode='11' versionName='1.9'",
-                        CERT="a" * 64, DN="CN=GProCopilot Agent")
+        self.fake_curl.chmod(0o755)
 
-    def run_validation(self, mode="release"):
-        return subprocess.run(["bash", str(self.root / "Scripts/verify_agent.sh"), mode, str(self.runtime)],
-                              env=self.env, capture_output=True, text=True)
-
-    def test_accepts_signed_release_with_matching_identity(self):
-        result = self.run_validation()
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_rejects_missing_apk(self):
-        (self.runtime / "GProCopilotAgent.apk").unlink()
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_empty_version(self):
-        (self.runtime / "agent_version.txt").write_text("")
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_debug_package_in_release(self):
-        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_wrong_version(self):
-        self.env["BADGING"] = "package: name='com.silencelee.agent' versionCode='8'"
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_version_pair_older_than_source(self):
-        # APK 与 sidecar 同为旧版 10 也不能通过 v11 源码的一致性校验。
-        self.env["BADGING"] = "package: name='com.silencelee.agent' versionCode='10' versionName='1.8'"
-        (self.runtime / "agent_version.txt").write_text("10\n")
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_wrong_certificate(self):
-        self.env["CERT"] = "b" * 64
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_wrong_certificate_name(self):
-        self.env["DN"] = "CN=Android Debug"
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_rejects_invalid_signature(self):
-        self.env["SIGNATURE_VALID"] = "no"
-        self.assertNotEqual(self.run_validation().returncode, 0)
-
-    def test_fetch_copies_sdk_adb_without_network(self):
-        platform_tools = self.sdk / "platform-tools"
-        platform_tools.mkdir()
-        adb = platform_tools / "adb"
-        adb.write_bytes(b"installed platform-tools fixture")
-        adb.chmod(0o755)
-        (platform_tools / "NOTICE.txt").write_text("license fixture\n")
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        curl = bin_dir / "curl"
-        curl.write_text('#!/bin/bash\nexit 97\n')
-        curl.chmod(0o755)
-        env = dict(self.env, PATH=str(bin_dir) + ":" + self.env["PATH"])
-        result = subprocess.run(["bash", str(self.root / "Scripts/fetch_adb.sh")],
-                                env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "Resources/runtime/adb").read_bytes(), adb.read_bytes())
-
-    def test_embeds_configuration_specific_apk_and_never_falls_back(self):
-        (self.root / "LICENSE").write_text("license fixture\n")
-        (self.root / "THIRD_PARTY_NOTICES.md").write_text("notices fixture\n")
         common = self.root / "Resources/runtime"
         common.mkdir()
         (common / "adb").write_bytes(b"adb fixture")
         (common / "adb").chmod(0o755)
-        (common / "adb-NOTICE.txt").write_text("license fixture\n")
-        debug = self.root / ".build/agent-runtime/debug"
-        debug.mkdir(parents=True)
-        (debug / "GProCopilotAgent.apk").write_bytes(b"debug fixture")
-        (debug / "agent_version.txt").write_text("11\n")
-        for config, expected in (("Release", b"controlled APK input"), ("Debug", b"debug fixture")):
-            env = dict(self.env)
-            if config == "Debug":
-                env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
-            dest = self.root / "bundles" / config / "runtime"
-            result = subprocess.run(["bash", str(self.root / "Scripts/embed_runtime.sh"), config, str(dest)],
-                                    env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((dest / "GProCopilotAgent.apk").read_bytes(), expected)
-            self.assertTrue(os.access(dest / "adb", os.X_OK))
-            self.assertEqual((dest.parent / "LICENSE").read_text(), "license fixture\n")
-            self.assertEqual((dest.parent / "THIRD_PARTY_NOTICES.md").read_text(), "notices fixture\n")
-        (self.runtime / "GProCopilotAgent.apk").unlink()
-        result = subprocess.run(["bash", str(self.root / "Scripts/embed_runtime.sh"),
-                                 "Release", str(self.root / "missing-bundle")],
-                                env=self.env, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / "missing-bundle").exists())
+        (common / "adb-NOTICE.txt").write_text("adb license fixture\n")
+        (self.root / "LICENSE").write_text("license fixture\n")
+        (self.root / "THIRD_PARTY_NOTICES.md").write_text("notices fixture\n")
 
-    def test_debug_accepts_its_own_identity_not_release(self):
-        self.assertNotEqual(self.run_validation("debug").returncode, 0)
-        self.env["BADGING"] = "package: name='com.silencelee.agent.debug' versionCode='11'"
-        self.env["DN"] = "CN=Android Debug"
-        self.assertEqual(self.run_validation("debug").returncode, 0)
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("GPRO_AGENT_RUNTIME_DIR", "GPRO_AGENT_LOCAL_APK",
+                                 "GPRO_FAKE_CURL_SOURCE", "CURL_LOG")}
+        self.env["PATH"] = str(self.bin) + ":" + self.env["PATH"]
+        self.env["CURL_LOG"] = str(self.curl_log)
 
-    def run_prepare(self, credentials=True, extra_env=None, args=()):
-        env = {k: v for k, v in self.env.items() if k not in AGENT_SECRETS}
-        env["GPRO_AGENT_SIGNING_DIR"] = str(self.root / "signing")
-        env["GPRO_RELEASE_RUNTIME_DIR"] = str(self.root / "ci-runtime")
-        if credentials:
-            env.update({
-                "AGENT_KEYSTORE_P12_BASE64": base64.b64encode(b"controlled p12").decode(),
-                "AGENT_KEYSTORE_PASSWORD": "fixture-password",
-                "AGENT_KEY_ALIAS": "fixture-alias",
-                "AGENT_TEST_PASSWORD": "fixture-password",
-            })
-        if extra_env:
-            env.update(extra_env)
-        return subprocess.run(["bash", str(self.root / "Scripts/prepare_agent_release.sh"), *args],
-                              env=env, capture_output=True, text=True)
+    def write_lock(self, repo="example/TestRepo", tag="v9.9", code="42", sha=None):
+        sha = self.apk_sha if sha is None else sha
+        self.lock.write_text(
+            f"AGENT_REPO={repo}\nAGENT_TAG={tag}\n"
+            f"AGENT_VERSION_CODE={code}\nAGENT_APK_SHA256={sha}\n")
 
-    def test_prepare_builds_signed_release_from_source_with_all_credentials(self):
-        result = self.run_prepare()
+    def run_fetch(self, extra_env=None):
+        env = dict(self.env)
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", str(self.root / "Scripts/fetch_agent.sh")],
+            cwd=self.cwd, env=env, capture_output=True, text=True)
+
+    def run_embed(self, configuration, destination, extra_env=None):
+        env = dict(self.env)
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", str(self.root / "Scripts/embed_runtime.sh"),
+             configuration, str(destination)],
+            cwd=self.cwd, env=env, capture_output=True, text=True)
+
+    def runtime_files(self, runtime=None):
+        directory = self.runtime if runtime is None else runtime
+        return sorted(p.name for p in directory.iterdir()) if directory.exists() else []
+
+    def test_fetch_uses_local_apk_and_writes_verified_version(self):
+        result = self.run_fetch({"GPRO_AGENT_LOCAL_APK": str(self.source),
+                                 "GPRO_FAKE_CURL_SOURCE": str(self.source)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), str(self.root / "ci-runtime"))
-        self.assertEqual((self.root / "ci-runtime/GProCopilotAgent.apk").read_bytes(),
-                         b"controlled APK input")
-        self.assertEqual((self.root / "ci-runtime/agent_version.txt").read_text().strip(), "11")
-        self.assertFalse((self.root / "signing").exists())
-        self.assertNotIn("fixture-password", result.stdout + result.stderr)
-        self.assertEqual((self.root / "ci-runtime/build-alias.txt").read_text().strip(),
-                         "fixture-alias")
-        self.assertIn("--variant release",
-                      (self.root / "ci-runtime/build-args.txt").read_text())
+        self.assertEqual((self.runtime / "GProCopilotAgent.apk").read_bytes(), self.APK)
+        self.assertEqual((self.runtime / "agent_version.txt").read_text().strip(), "42")
+        self.assertEqual(self.runtime_files(), ["GProCopilotAgent.apk", "agent_version.txt"])
+        self.assertFalse(self.curl_log.exists(), "local APK injection must not download")
 
-    def test_prepare_falls_back_to_presigned_apk_without_credentials(self):
-        result = self.run_prepare(credentials=False)
+    def test_cache_hit_skips_local_input_and_download(self):
+        self.runtime.mkdir(parents=True)
+        (self.runtime / "GProCopilotAgent.apk").write_bytes(self.APK)
+        (self.runtime / "agent_version.txt").write_text(" 42\n")
+        result = self.run_fetch({"GPRO_AGENT_LOCAL_APK": str(self.root / "missing.apk")})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), str(self.runtime))
-        self.assertFalse((self.root / "ci-runtime").exists())
-        self.assertFalse((self.root / "signing").exists())
+        self.assertEqual((self.runtime / "GProCopilotAgent.apk").read_bytes(), self.APK)
+        self.assertFalse(self.curl_log.exists(), "a verified cache hit must not download")
 
-    def test_prepare_rejects_partial_credentials(self):
-        result = self.run_prepare(extra_env={"AGENT_KEY_ALIAS": ""})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incomplete", result.stderr)
-        self.assertFalse((self.root / "signing").exists())
-        self.assertFalse((self.root / "ci-runtime").exists())
-
-    def test_prepare_requires_credentials_when_requested(self):
-        result = self.run_prepare(credentials=False, args=("--require-credentials",))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("required", result.stderr)
-
-    def test_prepare_fails_without_credentials_and_fallback_apk(self):
-        (self.runtime / "GProCopilotAgent.apk").unlink()
-        result = self.run_prepare(credentials=False)
-        self.assertNotEqual(result.returncode, 0)
-
-    def test_prepare_cleans_signing_material_when_build_fails(self):
-        result = self.run_prepare(extra_env={"FAKE_BUILD_FAIL": "1"})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / "signing").exists())
-
-    def test_prepare_rejects_runtime_inside_signing_directory(self):
-        result = self.run_prepare(extra_env={
-            "GPRO_RELEASE_RUNTIME_DIR": str(self.root / "signing/runtime"),
+    def test_custom_runtime_path_is_resolved_relative_to_repository_root(self):
+        result = self.run_fetch({
+            "GPRO_AGENT_RUNTIME_DIR": "custom/runtime",
+            "GPRO_AGENT_LOCAL_APK": str(self.source),
         })
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / "signing").exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        custom = self.root / "custom/runtime"
+        self.assertEqual((custom / "GProCopilotAgent.apk").read_bytes(), self.APK)
+        self.assertEqual((custom / "agent_version.txt").read_text().strip(), "42")
+        self.assertFalse((self.cwd / "custom").exists())
 
-    def test_build_agent_release_uses_explicit_runtime_directory(self):
-        env = dict(self.env, GPRO_RELEASE_RUNTIME_DIR=str(self.runtime))
-        result = subprocess.run(["bash", str(self.root / "Scripts/build_agent.sh"), "release"],
+    def test_sha256_mismatch_is_rejected_without_writing_targets(self):
+        tampered = self.root / "tampered.apk"
+        tampered.write_bytes(b"tampered")
+        result = self.run_fetch({"GPRO_AGENT_LOCAL_APK": str(tampered)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256", result.stderr)
+        self.assertFalse((self.runtime / "GProCopilotAgent.apk").exists())
+        self.assertFalse((self.runtime / "agent_version.txt").exists())
+
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        old_apk = b"previous bad cache"
+        (self.runtime / "GProCopilotAgent.apk").write_bytes(old_apk)
+        (self.runtime / "agent_version.txt").write_text("41\n")
+        result = self.run_fetch({"GPRO_AGENT_LOCAL_APK": str(tampered)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.runtime / "GProCopilotAgent.apk").read_bytes(), old_apk)
+        self.assertEqual((self.runtime / "agent_version.txt").read_text(), "41\n")
+        self.assertEqual(self.runtime_files(), ["GProCopilotAgent.apk", "agent_version.txt"])
+
+    def test_invalid_lock_values_are_rejected(self):
+        cases = {
+            "zero version": {"code": "0"},
+            "negative version": {"code": "-1"},
+            "nonnumeric version": {"code": "12x"},
+            "empty version": {"code": ""},
+            "short hash": {"sha": "a" * 63},
+            "nonhex hash": {"sha": "g" * 64},
+        }
+        for name, modification in cases.items():
+            with self.subTest(name=name):
+                self.write_lock(**modification)
+                runtime = self.root / f"runtime-{name.replace(' ', '-')}"
+                result = self.run_fetch({
+                    "GPRO_AGENT_RUNTIME_DIR": str(runtime),
+                    "GPRO_AGENT_LOCAL_APK": str(self.source),
+                })
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.runtime_files(runtime), [])
+
+    def test_download_uses_locked_release_url_and_atomically_verifies(self):
+        self.write_lock(repo="silence1422/GProCopilotAgent", tag="v2.0", code="12")
+        result = self.run_fetch({"GPRO_FAKE_CURL_SOURCE": str(self.source)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.curl_log.read_text()
+        self.assertIn("-fsSL", log)
+        self.assertIn("--retry 3", log)
+        self.assertIn("--connect-timeout 15", log)
+        self.assertIn(
+            "https://github.com/silence1422/GProCopilotAgent/releases/download/v2.0/GProCopilotAgent.apk",
+            log)
+        self.assertEqual((self.runtime / "GProCopilotAgent.apk").read_bytes(), self.APK)
+        self.assertEqual((self.runtime / "agent_version.txt").read_text().strip(), "12")
+        self.assertEqual(self.runtime_files(), ["GProCopilotAgent.apk", "agent_version.txt"])
+
+    def test_download_failure_cleans_temporary_file(self):
+        result = self.run_fetch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.runtime_files(), [])
+
+    def test_embed_uses_custom_runtime_for_both_configurations(self):
+        runtime = self.root / "custom/runtime"
+        runtime.mkdir(parents=True)
+        (runtime / "GProCopilotAgent.apk").write_bytes(self.APK)
+        (runtime / "agent_version.txt").write_text("42\n")
+        env = {
+            "GPRO_AGENT_RUNTIME_DIR": "custom/runtime",
+            "GPRO_AGENT_LOCAL_APK": str(self.root / "must-not-fetch.apk"),
+        }
+        for configuration in ("Debug", "Release"):
+            with self.subTest(configuration=configuration):
+                destination = self.root / "bundles" / configuration / "runtime"
+                result = self.run_embed(configuration, destination, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                embedded = destination / "GProCopilotAgent.apk"
+                self.assertEqual(embedded.read_bytes(), self.APK)
+                self.assertEqual(sha256(embedded.read_bytes()), self.apk_sha)
+                self.assertEqual((destination / "agent_version.txt").read_text().strip(), "42")
+                self.assertTrue(os.access(destination / "adb", os.X_OK))
+                self.assertEqual((destination / "adb").read_bytes(), b"adb fixture")
+                self.assertEqual((destination / "adb-NOTICE.txt").read_text(), "adb license fixture\n")
+                self.assertEqual((destination.parent / "LICENSE").read_text(), "license fixture\n")
+                self.assertEqual((destination.parent / "THIRD_PARTY_NOTICES.md").read_text(), "notices fixture\n")
+        self.assertFalse(self.curl_log.exists())
+
+    def test_embed_fetches_missing_or_stale_runtime_and_rejects_tampered_input(self):
+        destination = self.root / "bundles/Debug/runtime"
+        result = self.run_embed("Debug", destination, {"GPRO_AGENT_LOCAL_APK": str(self.source)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((destination / "GProCopilotAgent.apk").read_bytes(), self.APK)
+        self.assertEqual((self.runtime / "agent_version.txt").read_text().strip(), "42")
+
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        (self.runtime / "GProCopilotAgent.apk").write_bytes(b"stale APK")
+        (self.runtime / "agent_version.txt").write_text("41\n")
+        stale_destination = self.root / "bundles/Release/runtime"
+        result = self.run_embed("Release", stale_destination, {"GPRO_AGENT_LOCAL_APK": str(self.source)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((stale_destination / "GProCopilotAgent.apk").read_bytes(), self.APK)
+
+        tampered = self.root / "tampered.apk"
+        tampered.write_bytes(b"tampered")
+        (self.runtime / "GProCopilotAgent.apk").write_bytes(b"invalid")
+        (self.runtime / "agent_version.txt").write_text("41\n")
+        rejected_destination = self.root / "bundles/Bad/runtime"
+        result = self.run_embed("Debug", rejected_destination, {"GPRO_AGENT_LOCAL_APK": str(tampered)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(rejected_destination.exists())
+
+    def test_embed_rejects_invalid_configuration(self):
+        result = self.run_embed("Profile", self.root / "bad-destination")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "bad-destination").exists())
+
+    def test_fetch_adb_copies_sdk_platform_tools_without_network(self):
+        sdk = self.root / "sdk"
+        platform_tools = sdk / "platform-tools"
+        platform_tools.mkdir(parents=True)
+        adb = platform_tools / "adb"
+        adb.write_bytes(b"installed platform-tools fixture")
+        adb.chmod(0o755)
+        (platform_tools / "NOTICE.txt").write_text("platform-tools license fixture\n")
+        env = dict(self.env, ANDROID_HOME=str(sdk))
+        env.pop("ANDROID_SDK_ROOT", None)
+        result = subprocess.run(["bash", str(self.root / "Scripts/fetch_adb.sh")],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        empty = self.root / "empty-runtime"
-        empty.mkdir()
-        env["GPRO_RELEASE_RUNTIME_DIR"] = str(empty)
-        result = subprocess.run(["bash", str(self.root / "Scripts/build_agent.sh"), "release"],
-                                env=env, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "Resources/runtime/adb").read_bytes(), adb.read_bytes())
+        self.assertEqual((self.root / "Resources/runtime/adb-NOTICE.txt").read_text(),
+                         "platform-tools license fixture\n")
+        self.assertFalse(self.curl_log.exists())
 
 
 if __name__ == "__main__":

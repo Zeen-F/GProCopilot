@@ -13,15 +13,11 @@ xcuserdata/
 # XcodeGen 生成工程；project.yml 是唯一工程源
 GProCopilot.xcodeproj/
 
-# Android / Java 构建缓存
-tools/device_agent/build/
-*.class
+# Python 测试缓存
 __pycache__/
 *.pyc
-*.dex
-*.ap_
 
-# 随包下载或本地构建的运行时二进制
+# 随包下载的 adb 运行时二进制
 Resources/runtime/adb
 Resources/runtime/adb-NOTICE.txt
 Resources/runtime/*.apk
@@ -39,12 +35,6 @@ Resources/runtime/agent_version.txt
 .env
 .env.*
 *.log
-
-# 正式运行时目录仅允许公开分发输入
-Resources/release_runtime/*
-!Resources/release_runtime/README.md
-!Resources/release_runtime/GProCopilotAgent.apk
-!Resources/release_runtime/agent_version.txt
 
 # 工作目录与工具缓存
 .cache/

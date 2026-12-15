@@ -1,5 +1,0 @@
-# Release 证书 SHA-256（公开信息；来自 keytool -list -v，已与用户提供的指纹核对）。
-# CI 从 AGENT_KEYSTORE_P12_BASE64 现场签名时，证书指纹必须与本文件一致。
-# 更新位置：仅替换下面一行（64 位小写 hex，不含冒号）；更换签名身份时同步重建
-# Resources/release_runtime/ 的预签名兜底 APK，二者必须使用同一证书。
-6a2f617a85cf78365e5273d5ed0e045a3d874b217f0236b5806896dacfddaf3a

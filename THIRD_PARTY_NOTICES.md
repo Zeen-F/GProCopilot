@@ -18,13 +18,12 @@ That notice contains the upstream copyright and license texts for adb and its in
 
 ## Build and release tools
 
-XcodeGen, Android SDK build-tools / command-line tools, Java, and the GitHub Actions referenced by the workflows are build-time dependencies. Their licenses and terms remain with their respective upstream projects. These tools are not included in the Agent APK merely because they compile it.
+XcodeGen, Android SDK Platform-Tools, and the GitHub Actions referenced by the workflows are build-time dependencies. Their licenses and terms remain with their respective upstream projects. The device-agent APK is fetched as a prebuilt, signed release artifact from `silence1422/GProCopilotAgent`; its source and license are maintained in that repository.
 
 - XcodeGen: https://github.com/yonaskolb/XcodeGen
+- GProCopilotAgent: https://github.com/silence1422/GProCopilotAgent
 - actions/checkout: https://github.com/actions/checkout
-- actions/setup-java: https://github.com/actions/setup-java
 - actions/upload-artifact: https://github.com/actions/upload-artifact
-- android-actions/setup-android: https://github.com/android-actions/setup-android
 - softprops/action-gh-release: https://github.com/softprops/action-gh-release
 
 ## Device and platform interfaces

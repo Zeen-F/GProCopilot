@@ -59,16 +59,18 @@ GPro Copilot 只需在**第一次配对**时借用无线 ADB 部署轻量级守�
 
 * Apple Silicon Mac，Xcode 27+（`AppIcon.icon` 需要 Xcode 27）与 Command Line Tools
 * [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
-* JDK 17+ 与 Android SDK（`platforms;android-34`、`build-tools;34.0.0`、`cmdline-tools;latest`、`platform-tools`）
+* Android Platform-Tools（提供 `adb` 与 `NOTICE.txt`，可通过 `brew install --cask android-platform-tools` 安装）
 * `dmgbuild`（`python3 -m pip install --user dmgbuild`；用于生成带背景和图标布局的 DMG）
 
 ### 本地编译与打包
 
+设备端 Agent 已拆分为独立仓库 [silence1422/GProCopilotAgent](https://github.com/silence1422/GProCopilotAgent)。本仓库通过 `Resources/agent_release.lock` 固定已签名 Release 产物的仓库、Tag、版本码与 SHA-256；构建前由 `Scripts/fetch_agent.sh` 按需拉取到 `.build/agent-runtime` 并校验，校验通过的缓存可离线复用，无需 JDK 或 Android SDK 构建工具。
+
 克隆仓库后无需任何私钥即可直接编译调试或打包本地 DMG：
 
 ```bash
-# 1. 准备设备端 Debug Agent 与本机 adb
-./Scripts/build_agent.sh debug
+# 1. 按锁文件拉取并校验设备端 Agent，准备本机 adb
+./Scripts/fetch_agent.sh
 ./Scripts/fetch_adb.sh
 
 # 2. 生成 Xcode 工程并运行测试
@@ -84,9 +86,8 @@ xcodebuild test -project GProCopilot.xcodeproj -scheme GProCopilot \
 
 * `GProCopilot/` — macOS 端 SwiftUI 界面、控制管线、协议与系统服务适配
 * `GProCopilotTests/` — macOS 端单元测试与多分辨率布局测试
-* `tools/device_agent/` — 显示器端 Android Agent 与 MTK JNI / HIDL 桥接源码
-* `Resources/release_runtime/` — 预签名正式版 Agent APK
-* `Scripts/` — 构建、签名校验与 DMG 打包脚本
+* `Resources/agent_release.lock` — 设备端 Agent 的发布仓库、Tag、版本码与 APK SHA-256 锁定信息
+* `Scripts/` — 构建、Agent 拉取校验、adb 准备与 DMG 打包脚本
 
 ## 软件截图
 

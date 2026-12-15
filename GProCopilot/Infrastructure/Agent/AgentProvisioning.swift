@@ -17,7 +17,7 @@ enum AgentProvisionAction: Equatable {
 }
 
 enum AgentProvisioning {
-    /// Debug / Release 各自使用不同的 applicationId，见 `AgentIdentity`。
+    /// Debug / Release 统一使用锁定的正式 applicationId，见 `AgentIdentity`。
     static let package = AgentIdentity.package
 
     static func plan(adbConnected: Bool,

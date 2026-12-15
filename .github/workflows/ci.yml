@@ -20,26 +20,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Select Xcode 27.2
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version
-      - uses: android-actions/setup-android@v3
-        with:
-          # The legacy 'tools' package no longer exists in current SDK repos.
-          packages: 'platform-tools'
-      - name: Install build tools
+      - name: Install build dependencies
         run: |
           brew install xcodegen
-          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'cmdline-tools;latest' 'platform-tools'
+          brew install --cask android-platform-tools
       - name: Build and test both configurations
         env:
           GPRO_DERIVED_DATA: ${{ runner.temp }}/gpro-ci-derived-data
-          # CI never receives Agent signing secrets. Push and pull_request
-          # both verify the committed pre-signed fallback. Source signing
-          # happens only in the protected release workflow.
         run: ./Scripts/ci_build.sh

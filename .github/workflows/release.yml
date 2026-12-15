@@ -21,50 +21,22 @@ jobs:
   verify:
     runs-on: xcode-27
     timeout-minutes: 45
-    # Agent signing credentials are scoped to this protected environment.
-    environment: release
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Select Xcode 27.2
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version
-      - uses: android-actions/setup-android@v3
-        with:
-          # The legacy 'tools' package no longer exists in current SDK repos.
-          packages: 'platform-tools'
-      - name: Install build tools
+      - name: Install build dependencies
         run: |
           brew install xcodegen
-          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'cmdline-tools;latest' 'platform-tools'
+          brew install --cask android-platform-tools
       - name: Build and test both configurations
         env:
           GPRO_DERIVED_DATA: ${{ runner.temp }}/gpro-ci-derived-data
-          GPRO_REQUIRE_AGENT_CREDENTIALS: '1'
-          GPRO_RELEASE_RUNTIME_DIR: ${{ github.workspace }}/.build/agent-runtime/release
-          GPRO_AGENT_SIGNING_DIR: ${{ runner.temp }}/gpro-agent-signing
-          AGENT_KEYSTORE_P12_BASE64: ${{ secrets.AGENT_KEYSTORE_P12_BASE64 }}
-          AGENT_KEYSTORE_PASSWORD: ${{ secrets.AGENT_KEYSTORE_PASSWORD }}
-          AGENT_KEY_ALIAS: ${{ secrets.AGENT_KEY_ALIAS }}
         run: ./Scripts/ci_build.sh
-      - name: Upload verified release Agent APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-agent-apk
-          path: |
-            .build/agent-runtime/release/GProCopilotAgent.apk
-            .build/agent-runtime/release/agent_version.txt
-          if-no-files-found: error
-          retention-days: 1
-      - name: Remove temporary Agent signing material
-        if: always()
-        run: rm -rf "${RUNNER_TEMP}/gpro-agent-signing"
 
   package:
     needs: verify
@@ -74,41 +46,24 @@ jobs:
       contents: write
     # Configure environment reviewers to protect release credentials.
     environment: release
-    env:
-      GPRO_RELEASE_RUNTIME_DIR: ${{ github.workspace }}/.build/agent-runtime/release
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Select Xcode 27.2
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version
-      - uses: android-actions/setup-android@v3
-        with:
-          # The legacy 'tools' package no longer exists in current SDK repos.
-          packages: 'platform-tools'
-      - name: Install build tools
+      - name: Install build dependencies
         run: |
           brew install xcodegen
-          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'cmdline-tools;latest' 'platform-tools'
+          brew install --cask android-platform-tools
       - name: Install dmgbuild
         run: |
           python3 -m venv "$RUNNER_TEMP/dmgbuild-venv"
           "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --quiet dmgbuild
           echo "$RUNNER_TEMP/dmgbuild-venv/bin" >> "$GITHUB_PATH"
-      - name: Download verified release Agent APK
-        uses: actions/download-artifact@v4
-        with:
-          name: release-agent-apk
-          path: .build/agent-runtime/release
-      - name: Verify release Agent APK
-        run: ./Scripts/verify_agent.sh release "$GPRO_RELEASE_RUNTIME_DIR"
       - name: Resolve immutable release tag
         id: version
         env:
@@ -126,7 +81,7 @@ jobs:
           printf 'version=%s\ntag=%s\n' "$VERSION" "$TAG" >> "$GITHUB_OUTPUT"
       - name: Prepare runtime and project
         run: |
-          ./Scripts/build_agent.sh release
+          ./Scripts/fetch_agent.sh
           ./Scripts/fetch_adb.sh
           xcodegen generate
       - name: Build, sign and package

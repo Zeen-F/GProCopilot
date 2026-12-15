@@ -487,11 +487,11 @@ final class AppStateTests: XCTestCase {
 
         let savedMonitor = SavedMonitor(
             host: "127.0.0.1",
-            port: 39877,
+            port: 39876,
             deviceId: "dev-1",
             model: "G Pro 27U 2026",
             adbSerial: nil,
-            packageName: "com.silencelee.agent.debug"
+            packageName: "com.silencelee.agent"
         )
         MonitorConnectionPreferences.save(savedMonitor, to: defaults)
 
@@ -529,9 +529,9 @@ final class AppStateTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         MonitorConnectionPreferences.save(SavedMonitor(
-            host: "127.0.0.1", port: 39877, deviceId: "dev-1",
+            host: "127.0.0.1", port: 39876, deviceId: "dev-1",
             model: "G Pro 27U 2026", adbSerial: nil,
-            packageName: "com.silencelee.agent.debug"
+            packageName: "com.silencelee.agent"
         ), to: defaults)
         let store = DeviceControlStateStore(defaults: defaults)
         store.save(SavedDeviceControlState(backlight: 60, volume: 40, muted: false), for: "dev-1")
@@ -565,9 +565,9 @@ final class AppStateTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         MonitorConnectionPreferences.save(SavedMonitor(
-            host: "127.0.0.1", port: 39877, deviceId: "dev-1",
+            host: "127.0.0.1", port: 39876, deviceId: "dev-1",
             model: "G Pro 27U 2026", adbSerial: nil,
-            packageName: "com.silencelee.agent.debug"
+            packageName: "com.silencelee.agent"
         ), to: defaults)
         let store = DeviceControlStateStore(defaults: defaults)
         store.save(SavedDeviceControlState(backlight: nil, volume: 35, muted: false), for: "dev-1")

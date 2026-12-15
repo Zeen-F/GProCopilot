@@ -8,6 +8,7 @@ VERSION="${1:-}"
     printf '%s\n' 'release: invalid version' >&2; exit 1;
 }
 MODE="$("$ROOT/Scripts/release_mode.sh")"
+./Scripts/fetch_agent.sh
 DD="${GPRO_RELEASE_DERIVED_DATA:-$ROOT/.build/release-derived-data}"
 OUT="${GPRO_RELEASE_OUTPUT:-$ROOT/.build/release}"
 HARDENED=NO
