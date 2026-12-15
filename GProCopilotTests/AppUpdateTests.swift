@@ -614,7 +614,208 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(counter.count, 1)
     }
 
+    // MARK: - ReleaseNotesMarkdownParser
+
+    func testMarkdownParserHeadingsStripPrefix() {
+        let markdown = """
+        # 一级标题
+
+        ## 二级标题
+
+        ### 三级标题
+
+        #### 四级标题
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .heading(level: 1, text: "一级标题"),
+            .heading(level: 2, text: "二级标题"),
+            .heading(level: 3, text: "三级标题"),
+            .heading(level: 4, text: "四级标题")
+        ])
+    }
+
+    func testMarkdownParserUnorderedListsAndIndentLevels() {
+        let markdown = """
+        * 项目一
+        - 项目二
+          - 子项目
+            + 孙项目
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .unorderedListItem(indentLevel: 0, text: "项目一"),
+            .unorderedListItem(indentLevel: 0, text: "项目二"),
+            .unorderedListItem(indentLevel: 1, text: "子项目"),
+            .unorderedListItem(indentLevel: 2, text: "孙项目")
+        ])
+    }
+
+    func testMarkdownParserOrderedListsExtractMarkers() {
+        let markdown = """
+        1. 第一步
+        2. 第二步
+          1. 子步骤
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .orderedListItem(indentLevel: 0, marker: "1.", text: "第一步"),
+            .orderedListItem(indentLevel: 0, marker: "2.", text: "第二步"),
+            .orderedListItem(indentLevel: 1, marker: "1.", text: "子步骤")
+        ])
+    }
+
+    func testMarkdownParserCodeBlocksAndParagraphs() {
+        let markdown = """
+        说明段落第一行
+        说明段落第二行
+
+        ```swift
+        let value = 42
+        print(value)
+        ```
+
+        结束段落
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .paragraph(text: "说明段落第一行\n说明段落第二行"),
+            .codeBlock(code: "let value = 42\nprint(value)"),
+            .paragraph(text: "结束段落")
+        ])
+    }
+
+    func testMarkdownParserDividersAndEmptyInput() {
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse("---\n\n***\n完成"), [
+            .divider,
+            .divider,
+            .paragraph(text: "完成")
+        ])
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(""), [])
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse("   \n\n\t\n"), [])
+    }
+
+    func testMarkdownParserPreservesInlineTextAndParsesRichAttributes() throws {
+        let inline = "支持 **粗体**、`代码` 与 [链接](https://example.com)"
+        let blocks = ReleaseNotesMarkdownParser.parse("- \(inline)")
+        XCTAssertEqual(blocks, [.unorderedListItem(indentLevel: 0, text: inline)])
+
+        let attributed = ReleaseNotesMarkdownParser.inlineAttributedString(inline)
+        XCTAssertEqual(String(attributed.characters), "支持 粗体、代码 与 链接")
+        XCTAssertTrue(attributed.runs.contains {
+            $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+        })
+        XCTAssertTrue(attributed.runs.contains {
+            $0.inlinePresentationIntent?.contains(.code) == true
+        })
+        XCTAssertTrue(attributed.runs.contains {
+            $0.link == URL(string: "https://example.com")
+        })
+    }
+
     // MARK: - AppState integration
+
+    func testManualCheckPresentsReleaseNotesWhenUpdateAvailable() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+            (data, updateTestResponse())
+        })
+        let service = AppUpdateService(currentVersion: "1.0.5",
+                                       client: client,
+                                       defaults: defaults,
+                                       logger: logger)
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+        XCTAssertFalse(state.isReleaseNotesPresented)
+
+        state.checkForUpdates(userInitiated: true)
+
+        let deadline = Date().addingTimeInterval(2)
+        while !state.isReleaseNotesPresented && Date() < deadline {
+            await Task.yield()
+        }
+        guard case .available(let info) = state.updateState else {
+            XCTFail("手动检查应发现可用更新")
+            return
+        }
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertTrue(state.isReleaseNotesPresented, "手动检查命中新版本应自动弹出 Release Notes")
+
+        state.dismissReleaseNotes()
+        XCTAssertFalse(state.isReleaseNotesPresented)
+    }
+
+    func testAutomaticCheckDoesNotPresentReleaseNotes() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+            (data, updateTestResponse())
+        })
+        let service = AppUpdateService(currentVersion: "1.0.5",
+                                       client: client,
+                                       defaults: defaults,
+                                       logger: logger)
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+
+        state.checkForUpdates(userInitiated: false)
+
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if case .available = state.updateState { break }
+            await Task.yield()
+        }
+        for _ in 0..<10 { await Task.yield() }
+        guard case .available = state.updateState else {
+            XCTFail("自动检查应发布可用更新")
+            return
+        }
+        XCTAssertFalse(state.isReleaseNotesPresented, "自动静默检查不得主动弹窗打扰")
+    }
+
+    func testIgnoreAndDownloadResetReleaseNotesPresentation() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let urlRecorder = UpdateTestURLRecorder()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+            (data, updateTestResponse())
+        })
+        let service = AppUpdateService(currentVersion: "1.0.5",
+                                       client: client,
+                                       defaults: defaults,
+                                       logger: logger,
+                                       openURL: { urlRecorder.record($0) })
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+        await service.checkForUpdates(userInitiated: true)
+        guard case .available(let info) = state.updateState else {
+            XCTFail("前置条件：应发现可用更新")
+            return
+        }
+
+        state.presentReleaseNotes()
+        XCTAssertTrue(state.isReleaseNotesPresented)
+        state.openUpdateDownload()
+        XCTAssertFalse(state.isReleaseNotesPresented, "前往下载后应关闭 Release Notes")
+        XCTAssertEqual(urlRecorder.first?.absoluteString, info.downloadURL.absoluteString)
+
+        state.presentReleaseNotes()
+        XCTAssertTrue(state.isReleaseNotesPresented)
+        state.ignoreAvailableUpdate()
+        XCTAssertFalse(state.isReleaseNotesPresented, "忽略版本后应关闭 Release Notes")
+        XCTAssertEqual(state.updateState, .idle)
+        XCTAssertEqual(defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion), "1.0.6")
+    }
 
     func testAppStateAutoCheckBindingPersistsAndSyncsService() async throws {
         let defaults = makeDefaults()

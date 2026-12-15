@@ -2,18 +2,20 @@ import SwiftUI
 
 struct AppRootView: View {
     @EnvironmentObject private var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selection: NativePage? = .overview
     @State private var windowLayoutClass: WindowLayoutClass = .regular
 
     var body: some View {
-        NavigationSplitView {
-            AppSidebar(selection: $selection)
-        } detail: {
-            detailContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(AppBackgroundView())
+        ZStack {
+            mainContent
+            if state.isReleaseNotesPresented, let info = availableRelease {
+                releaseNotesOverlay(info)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    .zIndex(10)
+            }
         }
-        .navigationSplitViewStyle(.balanced)
+        .animation(.easeOut(duration: 0.18), value: state.isReleaseNotesPresented)
         .environment(\.windowLayoutClass, windowLayoutClass)
         .onGeometryChange(for: WindowLayoutClass.self) { proxy in
             WindowLayoutClass(width: proxy.size.width)
@@ -40,11 +42,6 @@ struct AppRootView: View {
                   page.needsConnection else { return }
             selection = .overview
         }
-        .overlay {
-            if state.isPresetBusy {
-                presetBusyOverlay
-            }
-        }
         .alert("预设与自动任务", isPresented: Binding(
             get: { state.presetError != nil },
             set: { if !$0 { state.presetError = nil } }
@@ -52,6 +49,40 @@ struct AppRootView: View {
             Button("好", role: .cancel) { state.presetError = nil }
         } message: {
             Text(state.presetError ?? "")
+        }
+    }
+
+    private var availableRelease: AppReleaseInfo? {
+        if case .available(let info) = state.updateState { return info }
+        return nil
+    }
+
+    private var mainContent: some View {
+        NavigationSplitView {
+            AppSidebar(selection: $selection)
+        } detail: {
+            detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AppBackgroundView())
+        }
+        .navigationSplitViewStyle(.balanced)
+        .overlay {
+            if state.isPresetBusy {
+                presetBusyOverlay
+            }
+        }
+    }
+
+    private func releaseNotesOverlay(_ info: AppReleaseInfo) -> some View {
+        ZStack {
+            AppColors.overlayScrim(colorScheme)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { state.dismissReleaseNotes() }
+
+            ReleaseNotesSheet(info: info)
+                .environmentObject(state)
+                .onExitCommand { state.dismissReleaseNotes() }
         }
     }
 

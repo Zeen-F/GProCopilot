@@ -422,6 +422,7 @@ struct AppMenuBarPanel: View {
         } else {
             state.navigate(to: .settings)
             onOpenMainWindow()
+            state.presentReleaseNotes()
         }
     }
 

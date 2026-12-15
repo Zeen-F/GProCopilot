@@ -28,6 +28,7 @@ final class AppState: ObservableObject {
     // MARK: - 响应式状态
 
     @Published private(set) var autostartStatus: LoginItemStatus = .notRegistered
+    @Published var isReleaseNotesPresented = false
 
     @Published private(set) var snapshot: MonitorSnapshot = .empty
     /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
@@ -1215,16 +1216,30 @@ final class AppState: ObservableObject {
 
     func checkForUpdates(userInitiated: Bool = false) {
         Task { [weak self] in
-            await self?.updateService.checkForUpdates(userInitiated: userInitiated)
+            guard let self else { return }
+            await self.updateService.checkForUpdates(userInitiated: userInitiated)
+            guard userInitiated, case .available = self.updateState else { return }
+            self.presentReleaseNotes()
         }
     }
 
+    func presentReleaseNotes() {
+        guard case .available = updateState else { return }
+        isReleaseNotesPresented = true
+    }
+
+    func dismissReleaseNotes() {
+        isReleaseNotesPresented = false
+    }
+
     func ignoreAvailableUpdate() {
+        isReleaseNotesPresented = false
         guard case .available(let info) = updateState else { return }
         updateService.ignoreVersion(info.version)
     }
 
     func openUpdateDownload() {
+        isReleaseNotesPresented = false
         guard case .available(let info) = updateState else { return }
         updateService.openReleasePage(info)
     }

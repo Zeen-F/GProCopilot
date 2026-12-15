@@ -176,6 +176,7 @@ final class StatusBarController: NSObject {
     func openAvailableUpdate() {
         closePanel()
         mainWindowPresenter?.showSettings()
+        state?.presentReleaseNotes()
     }
 
     // MARK: - 图标
