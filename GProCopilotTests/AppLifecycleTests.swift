@@ -3,6 +3,23 @@ import Carbon
 import XCTest
 @testable import GProCopilot
 
+private final class LaunchTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 private final class LaunchTestPresenter: MainWindowPresenting {
     private(set) var configuredStates: [AppState] = []
     private(set) var showMainWindowCalls = 0
@@ -20,7 +37,6 @@ private final class LaunchTestPresenter: MainWindowPresenting {
         showSettingsCalls += 1
     }
 }
-
 
 private final class LaunchTestLoginBackend: LoginItemBackend {
     var status: LoginItemStatus
@@ -89,21 +105,32 @@ final class AppLifecycleTests: XCTestCase {
 
     private func makeState(defaults: UserDefaults,
                            logger: AppLogger,
-                           loginBackend: LaunchTestLoginBackend) -> AppState {
+                           loginBackend: LaunchTestLoginBackend,
+                           updateCounter: LaunchTestCounter) -> AppState {
         let loginService = LoginItemService(backend: loginBackend,
                                             defaults: defaults,
                                             logger: logger)
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
+            updateCounter.increment()
+            throw URLError(.notConnectedToInternet)
+        })
+        let updateService = AppUpdateService(currentVersion: "1.0.5",
+                                             client: client,
+                                             defaults: defaults,
+                                             logger: logger)
         return AppState(session: RecordingMonitorSession(),
                         defaults: defaults,
                         logger: logger,
-                        loginItemService: loginService)
+                        loginItemService: loginService,
+                        updateService: updateService)
     }
 
     private func makeEnvironment(state: AppState,
                                  presenter: LaunchTestPresenter,
                                  mode: AppLaunchMode,
                                  installed: @escaping @MainActor (AppState) -> Void = { _ in },
-                                 dockVisibility: @escaping @MainActor (Bool) -> Void = { _ in })
+                                 dockVisibility: @escaping @MainActor (Bool) -> Void = { _ in },
+                                 updateDelay: Duration = .milliseconds(20))
         -> AppLifecycleEnvironment {
         AppLifecycleEnvironment(
             makeState: { state },
@@ -114,8 +141,16 @@ final class AppLifecycleTests: XCTestCase {
             applyAppearance: {},
             startDockMonitoring: {},
             setDockVisible: { dockVisibility($0) },
+            updateCheckDelay: updateDelay,
             blocksInTestHost: false
         )
+    }
+
+    private func waitForUpdateCheck(_ counter: LaunchTestCounter) async {
+        let deadline = Date().addingTimeInterval(2)
+        while counter.count == 0 && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     private func logText(_ logger: AppLogger, directory: URL) throws -> String {
@@ -124,13 +159,15 @@ final class AppLifecycleTests: XCTestCase {
         return try String(contentsOf: export, encoding: .utf8)
     }
 
-    func testZeroWindowLoginLaunchInitializesStatusBarWithoutShowingWindow() throws {
+    func testZeroWindowLoginLaunchInitializesStatusBarReconcilesAndSchedulesUpdate() async throws {
         let defaults = makeDefaults()
         defaults.set(true, forKey: AppPreferenceKey.autostartDesired)
         let (logger, logDirectory) = try makeLogger()
         let backend = LaunchTestLoginBackend(status: .notRegistered)
         backend.statusAfterRegister = .enabled
-        let state = makeState(defaults: defaults, logger: logger, loginBackend: backend)
+        let updateCounter = LaunchTestCounter()
+        let state = makeState(defaults: defaults, logger: logger,
+                              loginBackend: backend, updateCounter: updateCounter)
         let presenter = LaunchTestPresenter()
         var installedStates: [AppState] = []
         var dockVisibility: [Bool] = []
@@ -154,18 +191,23 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(backend.registerCalls, 1, "启动对账应独立于窗口执行")
         XCTAssertEqual(state.autostartStatus, .enabled)
 
+        await waitForUpdateCheck(updateCounter)
+        XCTAssertEqual(updateCounter.count, 1, "延迟自动检查更新应独立于窗口执行")
+
         let log = try logText(logger, directory: logDirectory)
         XCTAssertTrue(log.contains("检测到登录自启，静默驻留菜单栏"))
         XCTAssertFalse(log.contains("手动启动，打开主窗口"))
     }
 
-    func testManualLaunchShowsMainWindow() throws {
+    func testManualLaunchShowsMainWindowAndStillRunsLaunchTasks() async throws {
         let defaults = makeDefaults()
         defaults.set(true, forKey: AppPreferenceKey.autostartDesired)
         let (logger, logDirectory) = try makeLogger()
         let backend = LaunchTestLoginBackend(status: .notRegistered)
         backend.statusAfterRegister = .enabled
-        let state = makeState(defaults: defaults, logger: logger, loginBackend: backend)
+        let updateCounter = LaunchTestCounter()
+        let state = makeState(defaults: defaults, logger: logger,
+                              loginBackend: backend, updateCounter: updateCounter)
         let presenter = LaunchTestPresenter()
         var installedStates: [AppState] = []
         var dockVisibility: [Bool] = []
@@ -184,6 +226,8 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(installedStates.count, 1)
         XCTAssertTrue(dockVisibility.isEmpty, "手动启动由 MainWindowController 负责置前与 Dock 显示")
         XCTAssertEqual(backend.registerCalls, 1)
+        await waitForUpdateCheck(updateCounter)
+        XCTAssertEqual(updateCounter.count, 1)
 
         let log = try logText(logger, directory: logDirectory)
         XCTAssertTrue(log.contains("手动启动，打开主窗口"))
@@ -222,6 +266,7 @@ final class AppLifecycleTests: XCTestCase {
             applyAppearance: { appearanceCalls += 1 },
             startDockMonitoring: { dockMonitoringCalls += 1 },
             setDockVisible: { _ in dockVisibilityCalls += 1 },
+            updateCheckDelay: .milliseconds(10),
             blocksInTestHost: true
         )
         let delegate = AppLifecycleDelegate(environment: environment)
@@ -251,6 +296,7 @@ final class AppLifecycleTests: XCTestCase {
             applyAppearance: {},
             startDockMonitoring: {},
             setDockVisible: { _ in },
+            updateCheckDelay: .seconds(1),
             blocksInTestHost: false
         )
         let delegate = AppLifecycleDelegate(environment: environment)
@@ -265,7 +311,9 @@ final class AppLifecycleTests: XCTestCase {
     func testMainWindowControllerRoutesShowAndSettings() {
         let defaults = makeDefaults()
         let (logger, _) = try! makeLogger()
-        let state = makeState(defaults: defaults, logger: logger)
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
         var dockVisibility: [Bool] = []
         var activations = 0
         var presented: [AppState] = []
@@ -316,6 +364,7 @@ final class AppLifecycleTests: XCTestCase {
             applyAppearance: {},
             startDockMonitoring: {},
             setDockVisible: { _ in },
+            updateCheckDelay: .seconds(1),
             blocksInTestHost: false
         )
         let delegate = AppLifecycleDelegate(environment: environment)

@@ -30,4 +30,9 @@ enum AppPreferenceKey {
 
     // MARK: - 登录自启
     static let autostartDesired = "gpro.autostart.desired"
+
+    // MARK: - 应用更新
+    static let updateLastCheckedAt = "gpro.update.lastCheckedAt"
+    static let updateIgnoredVersion = "gpro.update.ignoredVersion"
+    static let updateRateLimitUntil = "gpro.update.rateLimitUntil"
 }

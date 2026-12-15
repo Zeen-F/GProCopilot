@@ -1,0 +1,600 @@
+import XCTest
+@testable import GProCopilot
+
+private final class UpdateTestRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [URLRequest] = []
+
+    func record(_ request: URLRequest) {
+        lock.lock()
+        requests.append(request)
+        lock.unlock()
+    }
+
+    var firstName: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests.first?.value(forHTTPHeaderField: "User-Agent")
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests.count
+    }
+}
+
+private final class UpdateTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private final class UpdateTestURLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func record(_ url: URL) {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+    }
+
+    var first: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls.first
+    }
+}
+
+private func updateTestResponse(statusCode: Int = 200,
+                                headers: [String: String] = [:]) -> HTTPURLResponse {
+    HTTPURLResponse(url: GitHubReleaseClient.latestReleaseURL,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: headers)!
+}
+
+private func updateTestReleaseData(
+    tag: String = "v1.0.6",
+    name: String = "GPro Copilot 1.0.6",
+    body: String = "修复若干问题\n提升连接稳定性",
+    htmlURL: String = "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6",
+    assets: [[String: Any]]? = [[
+        "name": "GProCopilot-1.0.6.dmg",
+        "browser_download_url": "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg"
+    ]],
+    draft: Bool = false,
+    prerelease: Bool = false
+) -> Data {
+    var object: [String: Any] = [
+        "tag_name": tag,
+        "name": name,
+        "body": body,
+        "html_url": htmlURL,
+        "published_at": "2026-12-15T08:00:00Z",
+        "prerelease": prerelease,
+        "draft": draft
+    ]
+    if let assets {
+        object["assets"] = assets
+    }
+    return try! JSONSerialization.data(withJSONObject: object)
+}
+
+private final class StubUpdateURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    private static let lock = NSLock()
+
+    static func setHandler(_ handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    private static func currentHandler() -> ((URLRequest) throws -> (HTTPURLResponse, Data))? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        do {
+            guard let handler = Self.currentHandler() else {
+                throw URLError(.badServerResponse)
+            }
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@MainActor
+final class AppUpdateTests: XCTestCase {
+    private func makeDefaults() -> UserDefaults {
+        let suite = "AppUpdateTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private func makeLogger() throws -> AppLogger {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return AppLogger(directory: directory)
+    }
+
+    private func makeService(currentVersion: String = "1.0.5",
+                             defaults: UserDefaults,
+                             logger: AppLogger,
+                             now: @escaping () -> Date = Date.init,
+                             openURL: @escaping (URL) -> Void = { _ in },
+                             fetch: @escaping GitHubReleaseClient.Fetcher) -> AppUpdateService {
+        let client = GitHubReleaseClient(currentVersion: currentVersion, latestURL: GitHubReleaseClient.apiReleaseURL, now: now, fetch: fetch)
+        return AppUpdateService(currentVersion: currentVersion,
+                                client: client,
+                                defaults: defaults,
+                                logger: logger,
+                                now: now,
+                                openURL: openURL)
+    }
+
+    private func assertRateLimitError(_ client: GitHubReleaseClient,
+                                      resetAt: Date,
+                                      file: StaticString = #filePath,
+                                      line: UInt = #line) async {
+        do {
+            _ = try await client.fetchLatestRelease()
+            XCTFail("应抛出限流错误", file: file, line: line)
+        } catch let error as AppUpdateError {
+            XCTAssertEqual(error, .rateLimited(resetAt: resetAt), file: file, line: line)
+        } catch {
+            XCTFail("错误类型不符：\(error)", file: file, line: line)
+        }
+    }
+
+    // MARK: - AppVersion
+
+    func testVersionComparisonHandlesPrefixAndNumericSegments() throws {
+        let v103 = try XCTUnwrap(AppVersion("1.0.3"))
+        let v104 = try XCTUnwrap(AppVersion("v1.0.4"))
+        XCTAssertLessThan(v103, v104)
+        XCTAssertGreaterThan(v104, v103)
+
+        let v109 = try XCTUnwrap(AppVersion("1.0.9"))
+        let v110 = try XCTUnwrap(AppVersion("1.0.10"))
+        XCTAssertLessThan(v109, v110)
+
+        XCTAssertEqual(AppVersion("v1.0.5"), AppVersion("1.0.5"))
+        XCTAssertGreaterThan(try XCTUnwrap(AppVersion("1.0.5")),
+                             try XCTUnwrap(AppVersion("1.0.5-beta.1")))
+    }
+
+    func testPrereleaseRecognitionAndInvalidTagRejection() throws {
+        XCTAssertTrue(try XCTUnwrap(AppVersion("1.0.6-beta.1")).isPrerelease)
+        XCTAssertTrue(try XCTUnwrap(AppVersion("v1.0.6-rc.1")).isPrerelease)
+        XCTAssertFalse(try XCTUnwrap(AppVersion("v1.0.6")).isPrerelease)
+
+        for raw in ["", "v", "V", "not-a-version", "1.0.x", "1..0", "1.0.5-", "1.0.5 beta", "v1.0.5+meta"] {
+            XCTAssertNil(AppVersion(raw), "应拒绝非法版本号 \(raw)")
+        }
+    }
+
+    // MARK: - AppUpdatePolicy
+
+    func testUpdatePolicyCooldownRateLimitAndIgnoredVersion() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(AppUpdatePolicy.allowsAutomaticCheck(now: now, lastCheckedAt: nil, rateLimitUntil: nil))
+        XCTAssertFalse(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now,
+            lastCheckedAt: now.addingTimeInterval(-23 * 3600),
+            rateLimitUntil: nil))
+        XCTAssertTrue(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now.addingTimeInterval(25 * 3600),
+            lastCheckedAt: now,
+            rateLimitUntil: nil))
+        XCTAssertFalse(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now,
+            lastCheckedAt: nil,
+            rateLimitUntil: now.addingTimeInterval(60)))
+        XCTAssertTrue(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now,
+            lastCheckedAt: nil,
+            rateLimitUntil: now.addingTimeInterval(-1)))
+
+        let version = try XCTUnwrap(AppVersion("1.0.6"))
+        XCTAssertTrue(AppUpdatePolicy.shouldPresent(version: version, ignoredVersion: nil, userInitiated: false))
+        XCTAssertFalse(AppUpdatePolicy.shouldPresent(version: version, ignoredVersion: "v1.0.6", userInitiated: false))
+        XCTAssertTrue(AppUpdatePolicy.shouldPresent(version: version, ignoredVersion: "1.0.6", userInitiated: true))
+    }
+
+    // MARK: - GitHubReleaseClient
+
+    func testClientParsesReleasePrefersDMGAndSendsContractHeaders() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+
+        let fetched = try await client.fetchLatestRelease()
+        let info = try XCTUnwrap(fetched)
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertEqual(info.tagName, "v1.0.6")
+        XCTAssertEqual(info.title, "GPro Copilot 1.0.6")
+        XCTAssertEqual(info.body, "修复若干问题\n提升连接稳定性")
+        XCTAssertEqual(info.htmlURL.absoluteString,
+                       "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6")
+        XCTAssertEqual(info.downloadURL.absoluteString,
+                       "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg")
+        XCTAssertEqual(info.publishedAt, ISO8601DateFormatter().date(from: "2026-12-15T08:00:00Z"))
+        XCTAssertEqual(recorder.count, 1)
+        XCTAssertEqual(recorder.firstName, "GProCopilot/1.0.5")
+
+        let request = client.makeRequest()
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://api.github.com/repos/silence1422/GProCopilot/releases/latest")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.timeoutInterval, 10, accuracy: 0.01)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-GitHub-Api-Version"), "2022-11-28")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "GProCopilot/1.0.5")
+    }
+
+    func testClientFallsBackToReleaseHTMLWithoutDMGAsset() async throws {
+        let data = updateTestReleaseData(assets: [
+            ["name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"]
+        ])
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+            (data, updateTestResponse())
+        })
+        let fetched = try await client.fetchLatestRelease()
+        let info = try XCTUnwrap(fetched)
+        XCTAssertEqual(info.downloadURL.absoluteString,
+                       "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6")
+    }
+
+    func testClientSkipsDraftAndPrereleaseReleases() async throws {
+        let payloads = [
+            updateTestReleaseData(draft: true),
+            updateTestReleaseData(prerelease: true),
+            updateTestReleaseData(tag: "v1.1.0-beta.1")
+        ]
+        for data in payloads {
+            let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+                (data, updateTestResponse())
+            })
+            let info = try await client.fetchLatestRelease()
+            XCTAssertNil(info)
+        }
+    }
+
+    func testClientRejectsInvalidTag() async throws {
+        let data = updateTestReleaseData(tag: "not-a-version")
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+            (data, updateTestResponse())
+        })
+        do {
+            _ = try await client.fetchLatestRelease()
+            XCTFail("非法 tag 应抛错")
+        } catch let error as AppUpdateError {
+            XCTAssertEqual(error, .invalidVersion("not-a-version"))
+        }
+    }
+
+    func testClientParsesRateLimitRetryAfterAndResetHeaders() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let data = updateTestReleaseData()
+
+        let retryClient = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { _ in
+            (data, updateTestResponse(statusCode: 403, headers: ["Retry-After": "120"]))
+        })
+        await assertRateLimitError(retryClient, resetAt: now.addingTimeInterval(120))
+
+        let resetEpoch: TimeInterval = 1_700_003_600
+        let resetClient = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { _ in
+            (data, updateTestResponse(statusCode: 403, headers: ["X-RateLimit-Reset": "\(Int(resetEpoch))"]))
+        })
+        await assertRateLimitError(resetClient, resetAt: Date(timeIntervalSince1970: resetEpoch))
+    }
+
+    func testClientUsesInjectedURLSessionWithStubProtocol() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubUpdateURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let recorder = UpdateTestRequestRecorder()
+        let response = updateTestResponse()
+        let data = updateTestReleaseData()
+        StubUpdateURLProtocol.setHandler { request in
+            recorder.record(request)
+            return (response, data)
+        }
+        defer { StubUpdateURLProtocol.setHandler(nil) }
+
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, session: session)
+        let info = try await client.fetchLatestRelease()
+        XCTAssertEqual(info?.version, "1.0.6")
+        XCTAssertEqual(recorder.firstName, "GProCopilot/1.0.5")
+    }
+
+    // MARK: - AppUpdateService
+
+    func testServiceAutoCheckPublishesAvailableUpdate() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, now: { now }, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        guard case .available(let info) = service.state else {
+            XCTFail("应发现可用更新")
+            return
+        }
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertTrue(service.hasUnignoredUpdate)
+        XCTAssertEqual(recorder.count, 1)
+        XCTAssertNotNil(defaults.object(forKey: AppPreferenceKey.updateLastCheckedAt) as? Date)
+    }
+
+    func testServiceAutomaticCheckRespects24HourCooldown() async throws {
+        var currentDate = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 1)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 1, "24h 冷却期内自动检查应跳过")
+
+        currentDate.addTimeInterval(25 * 3600)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 2, "冷却结束后应再次检查")
+    }
+
+    func testServiceManualCheckBypassesCooldownAndReportsUpToDate() async throws {
+        let currentDate = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let sameVersion = updateTestReleaseData(tag: "v1.0.5")
+        let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
+            recorder.record(request)
+            return (sameVersion, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(service.state, .idle)
+        XCTAssertEqual(recorder.count, 1)
+
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .upToDate)
+        XCTAssertEqual(recorder.count, 2, "手动检查应绕过 24h 冷却")
+    }
+
+    func testServiceManualCheckFailureShowsFriendlyMessage() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
+            throw URLError(.timedOut)
+        })
+
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .failed("检查更新超时，请稍后重试"))
+    }
+
+    func testServiceAutomaticFailuresStayIdle() async throws {
+        for code in [URLError.Code.notConnectedToInternet, URLError.Code.timedOut] {
+            let defaults = makeDefaults()
+            let logger = try makeLogger()
+            let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
+                throw URLError(code)
+            })
+            await service.checkForUpdates(userInitiated: false)
+            XCTAssertEqual(service.state, .idle)
+        }
+    }
+
+    func testServiceRateLimitBackoffIsSilentAndBlocksAutomaticRetry() async throws {
+        var currentDate = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
+            recorder.record(request)
+            if recorder.count == 1 {
+                return (data, updateTestResponse(statusCode: 403, headers: ["Retry-After": "120"]))
+            }
+            return (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(service.state, .idle, "自动检查遇限流应静默保持 idle")
+        XCTAssertEqual(recorder.count, 1)
+        let stored = try XCTUnwrap(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil) as? Date)
+        XCTAssertEqual(stored.timeIntervalSince1970,
+                       currentDate.addingTimeInterval(120).timeIntervalSince1970,
+                       accuracy: 0.1)
+
+        currentDate.addTimeInterval(60)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 1, "限流退避期内自动检查应跳过")
+
+        currentDate.addTimeInterval(61)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 2)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil))
+    }
+
+    func testServiceManualRateLimitShowsFriendlyFailure() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, now: { now }, fetch: { _ in
+            (data, updateTestResponse(statusCode: 403, headers: ["Retry-After": "120"]))
+        })
+
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .failed("请求过于频繁，请稍后再试"))
+        XCTAssertNotNil(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil) as? Date)
+    }
+
+    func testServiceDraftReleaseIsSkipped() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestReleaseData(draft: true)
+        let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
+            (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(service.state, .idle)
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .upToDate)
+    }
+
+    func testServiceIgnoredVersionSuppressesAutoButManualStillShowsAvailable() async throws {
+        var currentDate = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { _ in
+            (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: false)
+        guard case .available = service.state else {
+            XCTFail("应发现新版")
+            return
+        }
+        XCTAssertTrue(service.hasUnignoredUpdate)
+        service.ignoreVersion("1.0.6")
+        XCTAssertEqual(defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion), "1.0.6")
+        XCTAssertEqual(service.state, .idle)
+        XCTAssertFalse(service.hasUnignoredUpdate)
+
+        currentDate.addTimeInterval(25 * 3600)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(service.state, .idle, "忽略版本不应触发自动提示")
+        XCTAssertFalse(service.hasUnignoredUpdate)
+
+        await service.checkForUpdates(userInitiated: true)
+        guard case .available(let info) = service.state else {
+            XCTFail("手动检查仍应展示最新可用版本")
+            return
+        }
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertFalse(service.hasUnignoredUpdate)
+    }
+
+    func testServiceDeduplicatesConcurrentChecks() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let counter = UpdateTestCounter()
+        let data = updateTestReleaseData()
+        let response = updateTestResponse()
+        let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
+            counter.increment()
+            try await Task.sleep(for: .milliseconds(120))
+            return (data, response)
+        })
+
+        let first = Task { await service.checkForUpdates(userInitiated: false) }
+        let deadline = Date().addingTimeInterval(1)
+        while (service.state != .checking || counter.count == 0) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(service.state, .checking)
+        XCTAssertEqual(counter.count, 1)
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(counter.count, 1, "检查中重复调用应直接忽略")
+        await first.value
+        XCTAssertEqual(counter.count, 1)
+    }
+
+    // MARK: - AppState integration
+
+    func testAppStateExposesUpdateStateIgnoreAndDownload() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let urlRecorder = UpdateTestURLRecorder()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+        let service = AppUpdateService(currentVersion: "1.0.5",
+                                       client: client,
+                                       defaults: defaults,
+                                       logger: logger,
+                                       openURL: { urlRecorder.record($0) })
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+
+        XCTAssertEqual(state.currentAppVersion, "1.0.5")
+        XCTAssertEqual(state.updateState, .idle)
+        XCTAssertFalse(state.hasUnignoredUpdate)
+
+        state.checkForUpdates(userInitiated: false)
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if case .available = state.updateState { break }
+            await Task.yield()
+        }
+        guard case .available(let info) = state.updateState else {
+            XCTFail("AppState 应发布可用更新")
+            return
+        }
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertTrue(state.hasUnignoredUpdate)
+
+        state.openUpdateDownload()
+        XCTAssertEqual(urlRecorder.first?.absoluteString, info.downloadURL.absoluteString)
+
+        state.ignoreAvailableUpdate()
+        XCTAssertFalse(state.hasUnignoredUpdate)
+        XCTAssertEqual(state.updateState, .idle)
+        XCTAssertEqual(defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion), "1.0.6")
+        XCTAssertEqual(recorder.count, 1)
+    }
+}

@@ -140,6 +140,7 @@ struct AppLifecycleEnvironment {
     var applyAppearance: @MainActor () -> Void
     var startDockMonitoring: @MainActor () -> Void
     var setDockVisible: @MainActor (Bool) -> Void
+    var updateCheckDelay: Duration
     var blocksInTestHost: Bool
 
     static func production() -> AppLifecycleEnvironment {
@@ -167,6 +168,7 @@ struct AppLifecycleEnvironment {
                     DockVisibilityCoordinator.hideDockIcon()
                 }
             },
+            updateCheckDelay: .seconds(3),
             blocksInTestHost: true
         )
     }
@@ -183,6 +185,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     private let environment: AppLifecycleEnvironment
     private var didFinishLaunching = false
     private var launchTasksScheduled = false
+    private var launchTask: Task<Void, Never>?
     private var capturedLaunchMode: AppLaunchMode?
 
     override init() {
@@ -249,13 +252,19 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 在启动完成后做一次登录项静默对账。
+    /// 在启动完成后做一次登录项静默对账，并延迟数秒发起自动检查更新。
     /// 单元测试宿主进程不得触碰本机登录项或发起真实网络请求。
     private func scheduleLaunchTasksIfReady() {
         guard didFinishLaunching, let state = appState, !launchTasksScheduled else { return }
         guard !(environment.blocksInTestHost && Self.isRunningTests) else { return }
         launchTasksScheduled = true
         state.reconcileAutostartOnLaunch()
+        let delay = environment.updateCheckDelay
+        launchTask = Task { @MainActor [weak state] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let state else { return }
+            await state.updateService.checkForUpdates(userInitiated: false)
+        }
     }
 
     private static var isRunningTests: Bool {

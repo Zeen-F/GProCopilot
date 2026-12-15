@@ -1,0 +1,188 @@
+import AppKit
+import Combine
+import Foundation
+
+enum AppUpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate
+    case available(AppReleaseInfo)
+    case failed(String)
+}
+
+/// 应用更新检查服务：自动检查静默失败，手动检查提供内联反馈。
+@MainActor
+final class AppUpdateService: ObservableObject {
+    @Published private(set) var state: AppUpdateState = .idle
+    @Published private(set) var ignoredVersion: String?
+
+    let currentVersion: String
+    private let client: GitHubReleaseClient
+    private let defaults: UserDefaults
+    private let logger: AppLogger
+    private let now: () -> Date
+    private let openURL: (URL) -> Void
+
+    nonisolated static var bundledVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    init(currentVersion: String = AppUpdateService.bundledVersion,
+         client: GitHubReleaseClient? = nil,
+         defaults: UserDefaults = .standard,
+         logger: AppLogger = .shared,
+         now: @escaping () -> Date = Date.init,
+         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+        self.currentVersion = currentVersion
+        self.client = client ?? GitHubReleaseClient(currentVersion: currentVersion, now: now)
+        self.defaults = defaults
+        self.logger = logger
+        self.now = now
+        self.openURL = openURL
+        self.ignoredVersion = defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion)
+    }
+
+    var hasUnignoredUpdate: Bool {
+        guard case .available(let info) = state,
+              let version = AppVersion(info.version) else {
+            return false
+        }
+        return AppUpdatePolicy.shouldPresent(version: version,
+                                             ignoredVersion: ignoredVersion,
+                                             userInitiated: false)
+    }
+
+    func checkForUpdates(userInitiated: Bool) async {
+        guard state != .checking else { return }
+        let checkTime = now()
+        if !userInitiated {
+            let allowed = AppUpdatePolicy.allowsAutomaticCheck(
+                now: checkTime,
+                lastCheckedAt: storedDate(forKey: AppPreferenceKey.updateLastCheckedAt),
+                rateLimitUntil: storedDate(forKey: AppPreferenceKey.updateRateLimitUntil))
+            guard allowed else { return }
+        }
+
+        state = .checking
+        do {
+            let release = try await client.fetchLatestRelease()
+            defaults.set(checkTime, forKey: AppPreferenceKey.updateLastCheckedAt)
+            defaults.removeObject(forKey: AppPreferenceKey.updateRateLimitUntil)
+
+            guard let release else {
+                state = userInitiated ? .upToDate : .idle
+                return
+            }
+            guard let current = AppVersion(currentVersion),
+                  let latest = AppVersion(release.version) else {
+                logger.log(.warn, module: "Update",
+                           "版本号解析失败：当前 \(currentVersion)，远端 \(release.version)")
+                state = userInitiated ? .failed("更新版本号格式异常") : .idle
+                return
+            }
+
+            if latest > current {
+                if AppUpdatePolicy.shouldPresent(version: latest,
+                                                 ignoredVersion: ignoredVersion,
+                                                 userInitiated: userInitiated) {
+                    state = .available(release)
+                    logger.log(.info, module: "Update", "发现新版本 \(latest.displayString)")
+                } else {
+                    state = .idle
+                    logger.log(.info, module: "Update", "发现已忽略版本 \(latest.displayString)，不提示")
+                }
+            } else {
+                state = userInitiated ? .upToDate : .idle
+            }
+        } catch {
+            if case AppUpdateError.rateLimited(let resetAt) = error {
+                defaults.set(resetAt, forKey: AppPreferenceKey.updateRateLimitUntil)
+                logger.log(.warn, module: "Update",
+                           "检查更新触发限流，\(Self.logDate(resetAt)) 前暂停自动检查")
+            } else {
+                logger.log(.warn, module: "Update",
+                           "检查更新失败：\(Self.logMessage(for: error))")
+            }
+            state = userInitiated ? .failed(Self.friendlyMessage(for: error)) : .idle
+        }
+    }
+
+    func ignoreVersion(_ version: String) {
+        let normalized = AppVersion(version)?.displayString ?? version
+        ignoredVersion = normalized
+        defaults.set(normalized, forKey: AppPreferenceKey.updateIgnoredVersion)
+        logger.log(.info, module: "Update", "已忽略版本 \(normalized)")
+        if case .available(let info) = state,
+           AppVersion(info.version) == AppVersion(normalized) {
+            state = .idle
+        }
+    }
+
+    func openReleasePage(_ info: AppReleaseInfo) {
+        logger.log(.info, module: "Update", "打开更新下载：\(info.downloadURL.absoluteString)")
+        openURL(info.downloadURL)
+    }
+
+    private func storedDate(forKey key: String) -> Date? {
+        if let date = defaults.object(forKey: key) as? Date {
+            return date
+        }
+        if let interval = defaults.object(forKey: key) as? Double, interval > 0 {
+            return Date(timeIntervalSince1970: interval)
+        }
+        return nil
+    }
+
+    private static func friendlyMessage(for error: Error) -> String {
+        if let updateError = error as? AppUpdateError {
+            switch updateError {
+            case .rateLimited:
+                return "请求过于频繁，请稍后再试"
+            case .invalidVersion:
+                return "更新版本号格式异常"
+            case .decodingFailed, .invalidResponse:
+                return "更新信息格式异常，请稍后重试"
+            case .httpStatus(let code):
+                return "检查更新失败（HTTP \(code)）"
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "检查更新超时，请稍后重试"
+            case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost,
+                 .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed:
+                return "无法连接网络，请稍后重试"
+            default:
+                return "检查更新失败，请稍后重试"
+            }
+        }
+        return "检查更新失败，请稍后重试"
+    }
+
+    private static func logMessage(for error: Error) -> String {
+        if let updateError = error as? AppUpdateError {
+            switch updateError {
+            case .rateLimited(let resetAt):
+                return "限流至 \(logDate(resetAt))"
+            case .httpStatus(let code):
+                return "HTTP \(code)"
+            case .invalidResponse:
+                return "invalid response"
+            case .decodingFailed:
+                return "decoding failed"
+            case .invalidVersion(let tag):
+                return "invalid version \(tag)"
+            }
+        }
+        if let urlError = error as? URLError {
+            return "URLError \(urlError.code.rawValue)"
+        }
+        return error.localizedDescription
+    }
+
+    private static func logDate(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        return formatter.string(from: date)
+    }
+}

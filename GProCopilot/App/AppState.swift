@@ -22,6 +22,7 @@ final class AppState: ObservableObject {
     let brightness: BrightnessSyncCoordinator
     let input: InputCoordinator
     let hdrDimming: HDRDimmingCoordinator
+    let updateService: AppUpdateService
     private let loginItemService: LoginItemService
 
     // MARK: - 响应式状态
@@ -95,11 +96,13 @@ final class AppState: ObservableObject {
          hdrScreenChangeSettleDelay: Duration = .milliseconds(1200),
          logger: AppLogger = .shared,
          now: @escaping () -> Date = Date.init,
-         loginItemService: LoginItemService? = nil) {
+         loginItemService: LoginItemService? = nil,
+         updateService: AppUpdateService? = nil) {
         self.now = now
         self.logger = logger
         self.defaults = defaults
         self.loginItemService = loginItemService ?? LoginItemService(defaults: defaults, logger: logger)
+        self.updateService = updateService ?? AppUpdateService(defaults: defaults, logger: logger, now: now)
         self.synchronizeVRRSwitches = defaults.bool(forKey: AppPreferenceKey.synchronizeVRRSwitches)
         self.deviceStateStore = DeviceControlStateStore(defaults: defaults)
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
@@ -177,6 +180,8 @@ final class AppState: ObservableObject {
         brightness.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         input.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        updateService.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
         connection.onLog = { [logger] level, message in logger.log(level, module: "Connection", message) }
@@ -1181,6 +1186,28 @@ final class AppState: ObservableObject {
 
     func openLoginItemsSettings() {
         loginItemService.openLoginItemsSettings()
+    }
+
+    // MARK: - 应用更新
+
+    var updateState: AppUpdateState { updateService.state }
+    var hasUnignoredUpdate: Bool { updateService.hasUnignoredUpdate }
+    var currentAppVersion: String { updateService.currentVersion }
+
+    func checkForUpdates(userInitiated: Bool = false) {
+        Task { [weak self] in
+            await self?.updateService.checkForUpdates(userInitiated: userInitiated)
+        }
+    }
+
+    func ignoreAvailableUpdate() {
+        guard case .available(let info) = updateState else { return }
+        updateService.ignoreVersion(info.version)
+    }
+
+    func openUpdateDownload() {
+        guard case .available(let info) = updateState else { return }
+        updateService.openReleasePage(info)
     }
 
     func log(_ message: String) { logger.log(.info, module: "App", message) }

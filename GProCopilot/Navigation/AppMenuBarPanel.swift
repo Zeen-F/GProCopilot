@@ -70,11 +70,21 @@ struct AppMenuBarPanel: View {
             }
             Spacer(minLength: 0)
             Menu {
+                if let updateVersion = availableUpdateVersion {
+                    Button("发现新版本 v\(updateVersion)…", systemImage: "arrow.down.circle") {
+                        openUpdateSettings()
+                    }
+                    Divider()
+                }
                 if state.isConnected {
                     Button("重新连接", systemImage: "arrow.clockwise") { state.restoreSavedMonitor() }
                         .disabled(state.savedMonitor == nil || isConnecting)
                 }
                 Button("打开设备设置", systemImage: "gearshape") { openDeviceSettings() }
+                Button("检查更新…", systemImage: "arrow.triangle.2.circlepath") {
+                    state.checkForUpdates(userInitiated: true)
+                }
+                .disabled(state.updateState == .checking)
                 Divider()
                 Button("退出 GPro Copilot", systemImage: "power") { NSApp.terminate(nil) }
             } label: {
@@ -82,6 +92,15 @@ struct AppMenuBarPanel: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(AppColors.secondaryText)
                     .frame(width: 28, height: 28)
+                    .overlay(alignment: .topTrailing) {
+                        if state.hasUnignoredUpdate {
+                            Circle()
+                                .fill(AppColors.accent)
+                                .frame(width: 6, height: 6)
+                                .offset(x: -4, y: 4)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
@@ -383,6 +402,23 @@ struct AppMenuBarPanel: View {
     private func openDeviceSettings() {
         if let onOpenSettings {
             onOpenSettings()
+        } else {
+            state.navigate(to: .settings)
+            onOpenMainWindow()
+        }
+    }
+
+    private var availableUpdateVersion: String? {
+        guard state.hasUnignoredUpdate,
+              case .available(let info) = state.updateState else {
+            return nil
+        }
+        return info.version
+    }
+
+    private func openUpdateSettings() {
+        if let onOpenAvailableUpdate {
+            onOpenAvailableUpdate()
         } else {
             state.navigate(to: .settings)
             onOpenMainWindow()

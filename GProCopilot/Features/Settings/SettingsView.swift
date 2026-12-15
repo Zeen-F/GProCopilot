@@ -21,6 +21,7 @@ struct SettingsView: View {
             } right: {
                 VStack(spacing: AppSpacing.lg) {
                     appearanceCard
+                    UpdateCard()
                     KeyboardShortcutsCard()
                 }
             }
