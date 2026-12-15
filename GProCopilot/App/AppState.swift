@@ -54,6 +54,17 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 是否允许启动时静默检查更新；关闭后手动检查仍不受影响。
+    @Published var autoCheckForUpdates: Bool {
+        didSet {
+            guard autoCheckForUpdates != oldValue else { return }
+            defaults.set(autoCheckForUpdates, forKey: AppPreferenceKey.updateAutoCheckEnabled)
+            updateService.autoCheckEnabled = autoCheckForUpdates
+            logger.log(.info, module: "Update",
+                       "自动检查更新已\(autoCheckForUpdates ? "开启" : "关闭")")
+        }
+    }
+
     let logger: AppLogger
     private let defaults: UserDefaults
     private let deviceStateStore: DeviceControlStateStore
@@ -106,6 +117,8 @@ final class AppState: ObservableObject {
         self.synchronizeVRRSwitches = defaults.bool(forKey: AppPreferenceKey.synchronizeVRRSwitches)
         self.deviceStateStore = DeviceControlStateStore(defaults: defaults)
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
+        self.autoCheckForUpdates = defaults.object(
+            forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool ?? true
         self.provisioner = provisioner
         self.attachmentOverride = isMonitorAttached
         self.hdrController = hdrController ?? DisplayHDRController()

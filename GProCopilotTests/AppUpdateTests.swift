@@ -344,6 +344,71 @@ final class AppUpdateTests: XCTestCase {
 
     // MARK: - AppUpdateService
 
+    func testAutoCheckPreferenceDefaultsToEnabled() throws {
+        let defaults = makeDefaults()
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateAutoCheckEnabled))
+        let logger = try makeLogger()
+        let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
+            throw URLError(.badURL)
+        })
+        let now = Date(timeIntervalSince1970: 2_000_000)
+
+        XCTAssertTrue(service.autoCheckEnabled, "未设置时自动检查默认开启")
+        XCTAssertTrue(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now, lastCheckedAt: nil, rateLimitUntil: nil))
+        XCTAssertFalse(AppUpdatePolicy.allowsAutomaticCheck(
+            now: now, lastCheckedAt: nil, rateLimitUntil: nil, autoCheckEnabled: false))
+
+        service.autoCheckEnabled = false
+        XCTAssertEqual(defaults.object(forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool, false)
+        XCTAssertFalse(service.autoCheckEnabled)
+    }
+
+    func testServiceDisabledAutoCheckSkipsNetworkRequest() async throws {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: AppPreferenceKey.updateAutoCheckEnabled)
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+
+        XCTAssertFalse(service.autoCheckEnabled)
+        await service.checkForUpdates(userInitiated: false)
+
+        XCTAssertEqual(recorder.count, 0, "关闭自动检查后不得发起网络请求")
+        XCTAssertEqual(service.state, .idle)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateLastCheckedAt))
+    }
+
+    func testServiceManualCheckStillWorksWhenAutoCheckDisabled() async throws {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: AppPreferenceKey.updateAutoCheckEnabled)
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let service = makeService(defaults: defaults, logger: logger, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+
+        await service.checkForUpdates(userInitiated: true)
+
+        XCTAssertEqual(recorder.count, 1, "手动检查不受自动检查开关限制")
+        guard case .available(let info) = service.state else {
+            XCTFail("手动检查应发现可用更新")
+            return
+        }
+        XCTAssertEqual(info.version, "1.0.6")
+        XCTAssertFalse(service.autoCheckEnabled)
+
+        defaults.removeObject(forKey: AppPreferenceKey.updateLastCheckedAt)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 1, "手动检查后自动检查仍保持关闭")
+    }
+
     func testServiceAutoCheckPublishesAvailableUpdate() async throws {
         let now = Date(timeIntervalSince1970: 2_000_000)
         let defaults = makeDefaults()
@@ -550,6 +615,42 @@ final class AppUpdateTests: XCTestCase {
     }
 
     // MARK: - AppState integration
+
+    func testAppStateAutoCheckBindingPersistsAndSyncsService() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let recorder = UpdateTestRequestRecorder()
+        let data = updateTestReleaseData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { request in
+            recorder.record(request)
+            return (data, updateTestResponse())
+        })
+        let service = AppUpdateService(currentVersion: "1.0.5",
+                                       client: client,
+                                       defaults: defaults,
+                                       logger: logger)
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+
+        XCTAssertTrue(state.autoCheckForUpdates, "未设置时默认开启自动检查")
+        XCTAssertTrue(state.autoCheckForUpdatesBinding.wrappedValue)
+
+        state.autoCheckForUpdatesBinding.wrappedValue = false
+        XCTAssertFalse(state.autoCheckForUpdates)
+        XCTAssertEqual(defaults.object(forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool, false)
+        XCTAssertFalse(service.autoCheckEnabled)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 0)
+
+        state.autoCheckForUpdatesBinding.wrappedValue = true
+        XCTAssertTrue(state.autoCheckForUpdates)
+        XCTAssertEqual(defaults.object(forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool, true)
+        XCTAssertTrue(service.autoCheckEnabled)
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(recorder.count, 1)
+    }
 
     func testAppStateExposesUpdateStateIgnoreAndDownload() async throws {
         let defaults = makeDefaults()

@@ -23,6 +23,16 @@ final class AppUpdateService: ObservableObject {
     private let now: () -> Date
     private let openURL: (URL) -> Void
 
+    /// 持久化的自动检查开关；未设置时默认开启。
+    var autoCheckEnabled: Bool {
+        get {
+            defaults.object(forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool ?? true
+        }
+        set {
+            defaults.set(newValue, forKey: AppPreferenceKey.updateAutoCheckEnabled)
+        }
+    }
+
     nonisolated static var bundledVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     }
@@ -59,7 +69,8 @@ final class AppUpdateService: ObservableObject {
             let allowed = AppUpdatePolicy.allowsAutomaticCheck(
                 now: checkTime,
                 lastCheckedAt: storedDate(forKey: AppPreferenceKey.updateLastCheckedAt),
-                rateLimitUntil: storedDate(forKey: AppPreferenceKey.updateRateLimitUntil))
+                rateLimitUntil: storedDate(forKey: AppPreferenceKey.updateRateLimitUntil),
+                autoCheckEnabled: autoCheckEnabled)
             guard allowed else { return }
         }
 

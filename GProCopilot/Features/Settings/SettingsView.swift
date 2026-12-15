@@ -17,11 +17,13 @@ struct SettingsView: View {
             }
 
             OverviewPair {
-                MonitorConnectionCard(showsDeviceInformation: true)
+                VStack(spacing: AppSpacing.lg) {
+                    MonitorConnectionCard(showsDeviceInformation: true)
+                    UpdateCard()
+                }
             } right: {
                 VStack(spacing: AppSpacing.lg) {
                     appearanceCard
-                    UpdateCard()
                     KeyboardShortcutsCard()
                 }
             }

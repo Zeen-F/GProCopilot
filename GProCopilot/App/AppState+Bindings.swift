@@ -153,6 +153,13 @@ extension AppState {
         )
     }
 
+    var autoCheckForUpdatesBinding: Binding<Bool> {
+        Binding(
+            get: { self.autoCheckForUpdates },
+            set: { self.autoCheckForUpdates = $0 }
+        )
+    }
+
     var crosshairBinding: Binding<Int> {
         intBinding({ self.snapshot.crosshair }) { self.setCrosshair($0) }
     }

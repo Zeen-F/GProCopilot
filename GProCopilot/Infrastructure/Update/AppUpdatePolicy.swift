@@ -4,10 +4,12 @@ import Foundation
 enum AppUpdatePolicy {
     static let autoCheckInterval: TimeInterval = 24 * 60 * 60
 
-    /// 自动检查同时受 24h 冷却与 403 限流退避约束；手动检查不受此函数限制。
+    /// 自动检查同时受开关、24h 冷却与 403 限流退避约束；手动检查不受此函数限制。
     static func allowsAutomaticCheck(now: Date,
                                      lastCheckedAt: Date?,
-                                     rateLimitUntil: Date?) -> Bool {
+                                     rateLimitUntil: Date?,
+                                     autoCheckEnabled: Bool = true) -> Bool {
+        guard autoCheckEnabled else { return false }
         if let rateLimitUntil, now < rateLimitUntil {
             return false
         }

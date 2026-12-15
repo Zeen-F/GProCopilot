@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 设置页的应用更新卡片：展示当前版本、手动检查与忽略/下载入口。
+/// 设置页的应用更新卡片：自动检查开关、手动检查与忽略/下载入口。
 struct UpdateCard: View {
     @EnvironmentObject private var state: AppState
 
@@ -11,12 +11,20 @@ struct UpdateCard: View {
                     StatusPill(text: "v\(state.currentAppVersion)", level: .neutral)
                 }
 
-                HStack(spacing: AppSpacing.sm) {
-                    Text("通过 GitHub Releases 检查稳定版本更新")
-                        .font(AppTypography.helper)
-                        .foregroundStyle(AppColors.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: AppSpacing.sm)
+                ControlToggle(
+                    title: "自动检查更新",
+                    subtitle: "启动时每 24 小时静默检查一次稳定版",
+                    systemImage: "clock.arrow.circlepath",
+                    isOn: state.autoCheckForUpdatesBinding
+                )
+
+                CardDivider()
+
+                SettingsRow(
+                    title: "手动检查更新",
+                    subtitle: manualCheckSubtitle,
+                    systemImage: "arrow.triangle.2.circlepath"
+                ) {
                     checkButton
                 }
 
@@ -29,6 +37,21 @@ struct UpdateCard: View {
         state.updateState == .checking
     }
 
+    private var manualCheckSubtitle: String {
+        switch state.updateState {
+        case .idle:
+            return "当前版本 v\(state.currentAppVersion)"
+        case .checking:
+            return "正在检查 GitHub Releases…"
+        case .upToDate:
+            return "当前已是最新版本"
+        case .available(let info):
+            return "发现新版本 \(info.tagName)"
+        case .failed:
+            return "检查失败，请稍后重试"
+        }
+    }
+
     private var checkButton: some View {
         Button {
             state.checkForUpdates(userInitiated: true)
@@ -37,7 +60,7 @@ struct UpdateCard: View {
                 if isChecking {
                     ProgressView().controlSize(.small)
                 }
-                Text(isChecking ? "正在检查…" : "检查更新")
+                Text("检查更新")
             }
         }
         .appButton(prominent: false)
@@ -48,10 +71,8 @@ struct UpdateCard: View {
     @ViewBuilder
     private var statusContent: some View {
         switch state.updateState {
-        case .idle, .checking:
+        case .idle, .checking, .upToDate:
             EmptyView()
-        case .upToDate:
-            StatusBanner(title: "已是最新版本", level: .success)
         case .available(let info):
             availableContent(info)
         case .failed(let message):
@@ -77,7 +98,7 @@ struct UpdateCard: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxHeight: 140)
+                .frame(maxWidth: .infinity, maxHeight: 140)
                 .padding(AppSpacing.xs)
                 .background(
                     AppColors.controlFill,
@@ -85,17 +106,31 @@ struct UpdateCard: View {
                 )
             }
 
-            HStack(spacing: AppSpacing.xs) {
-                Button("前往下载") {
-                    state.openUpdateDownload()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AppSpacing.xs) {
+                    downloadButton
+                    ignoreButton
                 }
-                .appButton(prominent: true)
-
-                Button("忽略此版本") {
-                    state.ignoreAvailableUpdate()
+                VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                    downloadButton
+                    ignoreButton
                 }
-                .appButton()
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var downloadButton: some View {
+        Button("前往下载") {
+            state.openUpdateDownload()
+        }
+        .appButton(prominent: true)
+    }
+
+    private var ignoreButton: some View {
+        Button("忽略此版本") {
+            state.ignoreAvailableUpdate()
+        }
+        .appButton()
     }
 }
