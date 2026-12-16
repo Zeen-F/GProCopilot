@@ -96,12 +96,24 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: ./Scripts/release.sh "$VERSION"
+      - name: Generate static release manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 -I Scripts/generate_latest_manifest.py \
+            --version "$VERSION" --tag "$TAG" \
+            --dmg-name "GProCopilot-${VERSION}-arm64.dmg" \
+            --sha256-file ".build/release/GProCopilot-${VERSION}-arm64.dmg.sha256" \
+            --notes-file .github/RELEASE_NOTES.md \
+            --output .build/release/latest.json
       - uses: actions/upload-artifact@v4
         with:
           name: GProCopilot-${{ steps.version.outputs.version }}-arm64
           path: |
             .build/release/*.dmg
             .build/release/*.sha256
+            .build/release/latest.json
           if-no-files-found: error
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -115,3 +127,4 @@ jobs:
           files: |
             .build/release/GProCopilot-${{ steps.version.outputs.version }}-arm64.dmg
             .build/release/GProCopilot-${{ steps.version.outputs.version }}-arm64.dmg.sha256
+            .build/release/latest.json

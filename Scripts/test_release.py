@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Release mode/packaging boundary checks; never imports signing material."""
+import json
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +20,49 @@ class ReleaseTests(unittest.TestCase):
         env.update(values)
         return subprocess.run(["bash", str(ROOT / "Scripts/release_mode.sh")],
                               env=env, text=True, capture_output=True)
+
+    def generate_manifest(self, tmp, checksum):
+        (tmp / "checksum").write_text(checksum, encoding="utf-8")
+        (tmp / "notes").write_text("## 更新\n\n原文 **保留**\n", encoding="utf-8")
+        return subprocess.run([
+            sys.executable, "-I", str(ROOT / "Scripts/generate_latest_manifest.py"),
+            "--version", "1.0.6", "--tag", "v1.0.6",
+            "--dmg-name", "GProCopilot-1.0.6-arm64.dmg",
+            "--sha256-file", str(tmp / "checksum"), "--notes-file", str(tmp / "notes"),
+            "--output", str(tmp / "latest.json")], capture_output=True, text=True)
+
+    def test_manifest_preserves_notes_and_normalizes_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            result = self.generate_manifest(tmp, "AB" * 32 + "  image.dmg\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((tmp / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["version"], "1.0.6")
+            self.assertEqual(manifest["tag_name"], "v1.0.6")
+            self.assertEqual(manifest["title"], "GPro Copilot 1.0.6")
+            self.assertEqual(manifest["sha256"], "ab" * 32)
+            self.assertEqual(manifest["body"], (tmp / "notes").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["html_url"], "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6")
+            self.assertEqual(manifest["download_url"], "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6-arm64.dmg")
+            self.assertTrue(all(manifest.values()))
+
+    def test_manifest_rejects_invalid_hash_without_output(self):
+        for checksum in ["", "a" * 63, "a" * 65, "g" * 64]:
+            with self.subTest(checksum=checksum), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                result = self.generate_manifest(tmp, checksum)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((tmp / "latest.json").exists())
+
+    def test_release_workflow_generates_and_publishes_manifest(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        generation = workflow.index("python3 -I Scripts/generate_latest_manifest.py")
+        self.assertLess(workflow.index("name: Build, sign and package"), generation)
+        self.assertLess(generation, workflow.index("uses: actions/upload-artifact@v4"))
+        self.assertIn(".build/release/latest.json", workflow.split("uses: actions/upload-artifact@v4")[1].split("- name: Publish")[0])
+        self.assertIn(".build/release/latest.json", workflow.split("files: |")[1])
+        self.assertIn("fail_on_unmatched_files: true", workflow)
 
     def test_no_credentials_selects_adhoc(self):
         result = self.mode({})
