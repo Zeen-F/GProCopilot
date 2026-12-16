@@ -44,7 +44,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.silencelee.gprocopilot
         PRODUCT_NAME: GPro Copilot
         PRODUCT_MODULE_NAME: GProCopilot
-        MARKETING_VERSION: "1.0.5"
+        MARKETING_VERSION: "1.0.6"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
