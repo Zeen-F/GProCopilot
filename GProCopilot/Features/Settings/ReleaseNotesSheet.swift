@@ -112,7 +112,33 @@ struct ReleaseNotesSheet: View {
 
     // MARK: - 底部操作栏
 
+    @ViewBuilder
     private var footer: some View {
+        switch state.updateState {
+        case .downloading(_, let progress):
+            HStack(spacing: AppSpacing.md) {
+                ProgressView(value: progress).frame(maxWidth: .infinity)
+                Text("\(Int(progress * 100))%")
+                    .font(AppTypography.helper)
+                    .monospacedDigit()
+                    .foregroundStyle(AppColors.secondaryText)
+                FooterActionButton(title: "取消", kind: .secondary) { state.cancelInstall() }
+            }
+        case .installing:
+            HStack(spacing: AppSpacing.sm) {
+                ProgressView().controlSize(.small)
+                Text("正在替换并重启…")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+                Spacer()
+            }
+            .disabled(true)
+        default:
+            availableFooter
+        }
+    }
+
+    private var availableFooter: some View {
         HStack(alignment: .center) {
             Button {
                 state.ignoreAvailableUpdate()
@@ -133,8 +159,8 @@ struct ReleaseNotesSheet: View {
                 FooterActionButton(title: "稍后", kind: .secondary) {
                     state.dismissReleaseNotes()
                 }
-                FooterActionButton(title: "前往下载", kind: .primary) {
-                    state.openUpdateDownload()
+                FooterActionButton(title: state.canInstallInPlace(info) ? "立即更新" : "前往下载", kind: .primary) {
+                    state.installUpdate(info)
                 }
             }
         }

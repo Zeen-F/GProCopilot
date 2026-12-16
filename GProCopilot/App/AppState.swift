@@ -1227,6 +1227,7 @@ final class AppState: ObservableObject {
     var currentAppVersion: String { updateService.currentVersion }
 
     func checkForUpdates(userInitiated: Bool = false) {
+        guard !updateState.isBusy else { return }
         Task { [weak self] in
             guard let self else { return }
             await self.updateService.checkForUpdates(userInitiated: userInitiated)
@@ -1236,19 +1237,33 @@ final class AppState: ObservableObject {
     }
 
     func presentReleaseNotes() {
-        guard case .available = updateState else { return }
+        guard updateState.releaseInfo != nil else { return }
         isReleaseNotesPresented = true
     }
 
     func dismissReleaseNotes() {
+        if case .installing = updateState { return }
         isReleaseNotesPresented = false
     }
 
     func ignoreAvailableUpdate() {
-        isReleaseNotesPresented = false
         guard case .available(let info) = updateState else { return }
+        isReleaseNotesPresented = false
         updateService.ignoreVersion(info.version)
     }
+
+    func canInstallInPlace(_ info: AppReleaseInfo) -> Bool {
+        updateService.canInstallInPlace(info)
+    }
+
+    func installUpdate(_ info: AppReleaseInfo) {
+        guard !updateState.isBusy else { return }
+        if !canInstallInPlace(info) { isReleaseNotesPresented = false }
+        updateService.installUpdate(info)
+    }
+
+    func cancelInstall() { updateService.cancelInstall() }
+    func openReleasesPage() { updateService.openReleasesPage() }
 
     func openUpdateDownload() {
         isReleaseNotesPresented = false

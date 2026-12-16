@@ -7,7 +7,23 @@ enum AppUpdateState: Equatable {
     case checking
     case upToDate
     case available(AppReleaseInfo)
+    case downloading(AppReleaseInfo, progress: Double)
+    case installing(AppReleaseInfo)
     case failed(String)
+
+    var releaseInfo: AppReleaseInfo? {
+        switch self {
+        case .available(let info), .downloading(let info, _), .installing(let info): return info
+        default: return nil
+        }
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .installing: return true
+        default: return false
+        }
+    }
 }
 
 /// 应用更新检查服务：自动检查静默失败，手动检查提供内联反馈。
@@ -22,6 +38,9 @@ final class AppUpdateService: ObservableObject {
     private let logger: AppLogger
     private let now: () -> Date
     private let openURL: (URL) -> Void
+    private let installer: any AppUpdateInstalling
+    private var installTask: Task<Void, Never>?
+    private var installID: UUID?
 
     /// 持久化的自动检查开关；未设置时默认开启。
     var autoCheckEnabled: Bool {
@@ -42,13 +61,15 @@ final class AppUpdateService: ObservableObject {
          defaults: UserDefaults = .standard,
          logger: AppLogger = .shared,
          now: @escaping () -> Date = Date.init,
-         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+         installer: any AppUpdateInstalling = AppUpdateInstaller()) {
         self.currentVersion = currentVersion
         self.client = client ?? GitHubReleaseClient(currentVersion: currentVersion, now: now)
         self.defaults = defaults
         self.logger = logger
         self.now = now
         self.openURL = openURL
+        self.installer = installer
         self.ignoredVersion = defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion)
     }
 
@@ -63,7 +84,7 @@ final class AppUpdateService: ObservableObject {
     }
 
     func checkForUpdates(userInitiated: Bool) async {
-        guard state != .checking else { return }
+        guard !state.isBusy else { return }
         let checkTime = now()
         if !userInitiated {
             let allowed = AppUpdatePolicy.allowsAutomaticCheck(
@@ -109,7 +130,7 @@ final class AppUpdateService: ObservableObject {
             if case AppUpdateError.rateLimited(let resetAt) = error {
                 defaults.set(resetAt, forKey: AppPreferenceKey.updateRateLimitUntil)
                 logger.log(.warn, module: "Update",
-                           "检查更新触发限流，\(Self.logDate(resetAt)) 前暂停自动检查")
+                           "GitHub API 服务端限流，\(Self.logDate(resetAt)) 前暂停自动检查")
             } else {
                 logger.log(.warn, module: "Update",
                            "检查更新失败：\(Self.logMessage(for: error))")
@@ -118,7 +139,56 @@ final class AppUpdateService: ObservableObject {
         }
     }
 
+    func canInstallInPlace(_ info: AppReleaseInfo) -> Bool {
+        installer.canInstallInPlace(for: info)
+    }
+
+    func installUpdate(_ info: AppReleaseInfo) {
+        guard !state.isBusy, installTask == nil else { return }
+        guard canInstallInPlace(info) else { openReleasePage(info); return }
+        let id = UUID()
+        installID = id
+        state = .downloading(info, progress: 0)
+        installTask = Task { [weak self, installer] in
+            do {
+                try await installer.install(info, progress: { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.installID == id,
+                              case .downloading(_, let previous) = self.state,
+                              progress.isFinite else { return }
+                        self.state = .downloading(info, progress: max(previous, min(1, max(0, progress))))
+                    }
+                }, installing: { [weak self] in
+                    guard let self, self.installID == id else { return }
+                    self.state = .installing(info)
+                })
+            } catch {
+                guard let self, self.installID == id else { return }
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    self.state = .available(info)
+                } else {
+                    self.logger.log(.warn, module: "Update", "安装更新失败：\(error.localizedDescription)")
+                    self.state = .failed((error as? AppUpdateInstallError)?.errorDescription
+                                        ?? "更新下载或安装失败，请前往 GitHub 下载")
+                }
+            }
+            guard let self, self.installID == id else { return }
+            self.installTask = nil
+            self.installID = nil
+        }
+    }
+
+    func cancelInstall() {
+        guard case .downloading = state else { return }
+        installTask?.cancel()
+    }
+
+    func openReleasesPage() {
+        openURL(URL(string: "https://github.com/silence1422/GProCopilot/releases")!)
+    }
+
     func ignoreVersion(_ version: String) {
+        guard !state.isBusy else { return }
         let normalized = AppVersion(version)?.displayString ?? version
         ignoredVersion = normalized
         defaults.set(normalized, forKey: AppPreferenceKey.updateIgnoredVersion)

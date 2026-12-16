@@ -46,20 +46,30 @@ struct UpdateCard: View {
             return "当前已是最新版本"
         case .available(let info):
             return "发现新版本 \(info.tagName)"
+        case .downloading(_, let progress):
+            return "正在下载更新 \(Int(progress * 100))%"
+        case .installing:
+            return "正在安装更新"
         case .failed:
-            return "检查失败"
+            return "更新失败"
         }
     }
 
     @ViewBuilder
     private var actionControl: some View {
-        if case .available = state.updateState {
-            Button("查看更新") {
+        switch state.updateState {
+        case .available, .downloading:
+            Button(state.updateState.isBusy ? "查看进度" : "查看更新") {
                 state.presentReleaseNotes()
             }
             .appButton(prominent: false)
             .fixedSize()
-        } else {
+        case .installing:
+            HStack(spacing: AppSpacing.xs) {
+                ProgressView().controlSize(.small)
+                Text("正在安装更新").font(AppTypography.helper)
+            }
+        default:
             checkButton
         }
     }
@@ -83,7 +93,8 @@ struct UpdateCard: View {
     @ViewBuilder
     private var statusContent: some View {
         if case .failed(let message) = state.updateState {
-            StatusBanner(title: "检查更新失败", message: message, level: .error)
+            StatusBanner(title: "应用更新失败", message: message, level: .error,
+                         actionTitle: "前往 GitHub", action: { state.openReleasesPage() })
         }
     }
 }

@@ -53,8 +53,7 @@ struct AppRootView: View {
     }
 
     private var availableRelease: AppReleaseInfo? {
-        if case .available(let info) = state.updateState { return info }
-        return nil
+        state.updateState.releaseInfo
     }
 
     private var mainContent: some View {
