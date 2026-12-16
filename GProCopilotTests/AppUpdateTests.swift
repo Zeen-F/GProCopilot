@@ -694,6 +694,104 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(ReleaseNotesMarkdownParser.parse("   \n\n\t\n"), [])
     }
 
+    func testMarkdownParserGitHubAlertNotePreservesInlineMarkdown() {
+        let markdown = """
+        > [!NOTE]
+        >
+        > 小米显示器原生 macOS 控制工具，目前仅在 **Redmi G Pro 27U 2026** 上完成实机测试，其他型号未经过测试。
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .blockquote(
+                callout: .note,
+                text: "小米显示器原生 macOS 控制工具，目前仅在 **Redmi G Pro 27U 2026** 上完成实机测试，其他型号未经过测试。"
+            )
+        ])
+    }
+
+    func testMarkdownParserGitHubAlertKindsAndCaseInsensitiveMarker() {
+        let markdown = """
+        > [!TIP]
+        > 提示正文
+
+        > [!IMPORTANT]
+        > 重要正文
+
+        > [!WARNING]
+        > 注意正文
+
+        > [!CAUTION]
+        > 警告正文
+
+        > [!note]
+        > 小写标记正文
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .blockquote(callout: .tip, text: "提示正文"),
+            .blockquote(callout: .important, text: "重要正文"),
+            .blockquote(callout: .warning, text: "注意正文"),
+            .blockquote(callout: .caution, text: "警告正文"),
+            .blockquote(callout: .note, text: "小写标记正文")
+        ])
+    }
+
+    func testMarkdownParserBlockquotesHandlePlainMultilineAndEmptyAlert() {
+        let multiline = """
+        >
+        > 第一行
+        > 第二行
+        >
+        > 第三行
+        >
+        """
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(multiline), [
+            .blockquote(callout: nil, text: "第一行\n第二行\n\n第三行")
+        ])
+
+        let markerOnly = """
+        > [!NOTE]
+        >
+        """
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markerOnly), [
+            .blockquote(callout: nil, text: "[!NOTE]")
+        ])
+    }
+
+    func testMarkdownParserBlockquoteIsolatesAdjacentBlocks() {
+        let markdown = """
+        # 标题
+        > 引用一
+        > 引用二
+        - 列表项
+        普通段落
+        > 引用三
+        ## 标题二
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .heading(level: 1, text: "标题"),
+            .blockquote(callout: nil, text: "引用一\n引用二"),
+            .unorderedListItem(indentLevel: 0, text: "列表项"),
+            .paragraph(text: "普通段落"),
+            .blockquote(callout: nil, text: "引用三"),
+            .heading(level: 2, text: "标题二")
+        ])
+    }
+
+    func testMarkdownParserFencedCodeKeepsAlertSyntaxVerbatim() {
+        let markdown = """
+        ```markdown
+        > [!NOTE]
+        > 代码内引用
+        ```
+        """
+
+        XCTAssertEqual(ReleaseNotesMarkdownParser.parse(markdown), [
+            .codeBlock(code: "> [!NOTE]\n> 代码内引用")
+        ])
+    }
+
     func testMarkdownParserPreservesInlineTextAndParsesRichAttributes() throws {
         let inline = "支持 **粗体**、`代码` 与 [链接](https://example.com)"
         let blocks = ReleaseNotesMarkdownParser.parse("- \(inline)")

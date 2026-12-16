@@ -2,6 +2,15 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// GitHub Alerts 支持的五种标准提示类型。
+enum MarkdownCalloutKind: Equatable {
+    case note
+    case tip
+    case important
+    case warning
+    case caution
+}
+
 /// Release Notes 的基础 Markdown 块级模型。
 enum MarkdownBlock: Equatable {
     case heading(level: Int, text: String)
@@ -10,9 +19,10 @@ enum MarkdownBlock: Equatable {
     case codeBlock(code: String)
     case divider
     case paragraph(text: String)
+    case blockquote(callout: MarkdownCalloutKind?, text: String)
 }
 
-/// 轻量纯 Swift Markdown 解析器：覆盖标题、列表、围栏代码块、分割线与段落。
+/// 轻量纯 Swift Markdown 解析器：覆盖标题、列表、围栏代码块、分割线、引用块与段落。
 enum ReleaseNotesMarkdownParser {
     static func parse(_ markdown: String) -> [MarkdownBlock] {
         let normalized = markdown
@@ -22,12 +32,40 @@ enum ReleaseNotesMarkdownParser {
 
         var blocks: [MarkdownBlock] = []
         var paragraphLines: [String] = []
+        var quoteLines: [String] = []
         var codeLines: [String]?
 
         func flushParagraph() {
             guard !paragraphLines.isEmpty else { return }
             blocks.append(.paragraph(text: paragraphLines.joined(separator: "\n")))
             paragraphLines.removeAll()
+        }
+
+        func flushQuote() {
+            guard !quoteLines.isEmpty else { return }
+            var lines = quoteLines
+            quoteLines.removeAll()
+            while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.removeFirst()
+            }
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.removeLast()
+            }
+            guard !lines.isEmpty else { return }
+
+            if let callout = calloutKind(from: lines[0]) {
+                var bodyLines = Array(lines.dropFirst())
+                while let first = bodyLines.first,
+                      first.trimmingCharacters(in: .whitespaces).isEmpty {
+                    bodyLines.removeFirst()
+                }
+                if !bodyLines.isEmpty {
+                    blocks.append(.blockquote(callout: callout,
+                                              text: bodyLines.joined(separator: "\n")))
+                    return
+                }
+            }
+            blocks.append(.blockquote(callout: nil, text: lines.joined(separator: "\n")))
         }
 
         for rawLine in lines {
@@ -45,39 +83,52 @@ enum ReleaseNotesMarkdownParser {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 flushParagraph()
+                flushQuote()
                 continue
             }
             if isFence(rawLine) {
                 flushParagraph()
+                flushQuote()
                 codeLines = []
+                continue
+            }
+            if let quote = parseQuoteLine(trimmed) {
+                flushParagraph()
+                quoteLines.append(quote)
                 continue
             }
             if isDivider(trimmed) {
                 flushParagraph()
+                flushQuote()
                 blocks.append(.divider)
                 continue
             }
             if let heading = parseHeading(trimmed) {
                 flushParagraph()
+                flushQuote()
                 blocks.append(heading)
                 continue
             }
             if let item = parseUnorderedItem(rawLine) {
                 flushParagraph()
+                flushQuote()
                 blocks.append(item)
                 continue
             }
             if let item = parseOrderedItem(rawLine) {
                 flushParagraph()
+                flushQuote()
                 blocks.append(item)
                 continue
             }
+            flushQuote()
             paragraphLines.append(trimmed)
         }
 
         if let code = codeLines {
             blocks.append(.codeBlock(code: code.joined(separator: "\n")))
         }
+        flushQuote()
         flushParagraph()
         return blocks
     }
@@ -109,6 +160,26 @@ enum ReleaseNotesMarkdownParser {
         let text = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         return .heading(level: level, text: text)
+    }
+
+    private static func parseQuoteLine(_ trimmed: String) -> String? {
+        guard trimmed.hasPrefix(">") else { return nil }
+        var remainder = trimmed.dropFirst()
+        if let first = remainder.first, first == " " || first == "\t" {
+            remainder = remainder.dropFirst()
+        }
+        return String(remainder)
+    }
+
+    private static func calloutKind(from line: String) -> MarkdownCalloutKind? {
+        switch line.trimmingCharacters(in: .whitespaces).uppercased() {
+        case "[!NOTE]": return .note
+        case "[!TIP]": return .tip
+        case "[!IMPORTANT]": return .important
+        case "[!WARNING]": return .warning
+        case "[!CAUTION]": return .caution
+        default: return nil
+        }
     }
 
     private static func indentation(_ line: String) -> (spaces: Int, rest: Substring) {
@@ -260,7 +331,63 @@ struct ReleaseNotesMarkdownView: View {
                 .foregroundStyle(AppColors.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        case .blockquote(let callout, let text):
+            if let callout {
+                calloutView(callout, text: text)
+            } else {
+                plainQuoteView(text)
+            }
         }
+    }
+
+    private func calloutView(_ kind: MarkdownCalloutKind, text: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AppSpacing.chipCorner, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: kind.symbolName)
+                    .font(AppTypography.status)
+                Text(kind.title)
+                    .font(AppTypography.sectionLabel)
+            }
+            .foregroundStyle(kind.accentColor)
+
+            inlineText(text)
+                .font(AppTypography.pageSubtitle)
+                .lineSpacing(4)
+                .foregroundStyle(AppColors.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, AppSpacing.sm + 3 + AppSpacing.xs)
+        .padding(.trailing, AppSpacing.sm)
+        .padding(.vertical, AppSpacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppColors.controlFill)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(kind.accentColor)
+                .frame(width: 3)
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(AppColors.cardStroke, lineWidth: 1)
+        }
+    }
+
+    private func plainQuoteView(_ text: String) -> some View {
+        inlineText(text)
+            .font(AppTypography.pageSubtitle)
+            .lineSpacing(4)
+            .foregroundStyle(AppColors.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 3 + AppSpacing.xs)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(AppColors.cardStroke)
+                    .frame(width: 3)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func inlineText(_ text: String) -> Text {
@@ -293,6 +420,38 @@ struct ReleaseNotesMarkdownView: View {
         case 2: return .system(size: 15, weight: .semibold)
         case 3: return .system(size: 14, weight: .semibold)
         default: return .system(size: 13, weight: .semibold)
+        }
+    }
+}
+
+private extension MarkdownCalloutKind {
+    var title: String {
+        switch self {
+        case .note: return "说明"
+        case .tip: return "提示"
+        case .important: return "重要"
+        case .warning: return "注意"
+        case .caution: return "警告"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .note: return "info.circle.fill"
+        case .tip: return "lightbulb.fill"
+        case .important: return "exclamationmark.bubble.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .caution: return "octagon.fill"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .note: return AppColors.accent
+        case .tip: return AppColors.success
+        case .important: return AppColors.info
+        case .warning: return AppColors.warning
+        case .caution: return AppColors.error
         }
     }
 }
