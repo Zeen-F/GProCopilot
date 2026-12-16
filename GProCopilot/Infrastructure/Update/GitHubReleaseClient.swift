@@ -1,6 +1,6 @@
 import Foundation
 
-/// 解析后的稳定版发布信息；下载地址优先指向 `.dmg` 资产。
+/// 解析后的稳定版发布信息；下载地址与可选校验和来自静态清单。
 struct AppReleaseInfo: Equatable, Sendable {
     let version: String
     let tagName: String
@@ -12,7 +12,7 @@ struct AppReleaseInfo: Equatable, Sendable {
     let sha256: String?
 
     init(version: String, tagName: String, title: String, body: String,
-         htmlURL: URL, downloadURL: URL, publishedAt: Date?, sha256: String? = nil) {
+         htmlURL: URL, downloadURL: URL, publishedAt: Date? = nil, sha256: String? = nil) {
         self.version = version
         self.tagName = tagName
         self.title = title
@@ -59,8 +59,6 @@ struct GitHubReleaseClient {
 
     static let latestReleaseURL = URL(
         string: "https://github.com/silence1422/GProCopilot/releases/latest/download/latest.json")!
-    static let apiReleaseURL = URL(
-        string: "https://api.github.com/repos/silence1422/GProCopilot/releases/latest")!
     static let requestTimeout: TimeInterval = 10
 
     let currentVersion: String
@@ -90,37 +88,19 @@ struct GitHubReleaseClient {
         self.fetch = fetch
     }
 
-    func makeRequest() -> URLRequest { makeRequest(url: latestURL) }
-
-    private func makeRequest(url: URL) -> URLRequest {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    func makeRequest() -> URLRequest {
+        var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "GET"
         request.timeoutInterval = Self.requestTimeout
-        request.setValue(url.host == "api.github.com" ? "application/vnd.github+json" : "application/json",
-                         forHTTPHeaderField: "Accept")
-        if url.host == "api.github.com" {
-            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("GProCopilot/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         return request
     }
 
-    /// 静态清单仅在 404 时回退 API；网络异常、损坏数据与其他 HTTP 错误均直接失败。
+    /// 始终只读取一次静态清单；任何 HTTP 错误、网络异常或损坏数据均直接失败。
     func fetchLatestRelease() async throws -> AppReleaseInfo? {
         let (data, response) = try await fetch(makeRequest())
         guard let http = response as? HTTPURLResponse else { throw AppUpdateError.invalidResponse }
-        if latestURL == Self.apiReleaseURL {
-            try validateStatus(http)
-            return try decodeAPI(data)
-        }
-        if http.statusCode == 404 {
-            let (fallbackData, fallbackResponse) = try await fetch(makeRequest(url: Self.apiReleaseURL))
-            guard let fallbackHTTP = fallbackResponse as? HTTPURLResponse else {
-                throw AppUpdateError.invalidResponse
-            }
-            try validateStatus(fallbackHTTP)
-            return try decodeAPI(fallbackData)
-        }
         try validateStatus(http)
         let payload: StaticReleasePayload
         do { payload = try JSONDecoder().decode(StaticReleasePayload.self, from: data) }
@@ -158,44 +138,6 @@ struct GitHubReleaseClient {
             && !url.pathComponents.contains("..")
     }
 
-    private func decodeAPI(_ data: Data) throws -> AppReleaseInfo? {
-        let payload: GitHubReleasePayload
-        do {
-            payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
-        } catch {
-            throw AppUpdateError.decodingFailed
-        }
-
-        if payload.draft == true || payload.prerelease == true {
-            return nil
-        }
-        guard let version = AppVersion(payload.tag_name) else {
-            throw AppUpdateError.invalidVersion(payload.tag_name)
-        }
-        if version.isPrerelease {
-            return nil
-        }
-
-        let dmgAsset = payload.assets?.first {
-            $0.name.lowercased().hasSuffix(".dmg")
-        }
-        let downloadURL = dmgAsset?.browserDownloadURL ?? payload.html_url
-        guard Self.isSafeReleaseURL(payload.html_url), Self.isSafeReleaseURL(downloadURL) else {
-            throw AppUpdateError.decodingFailed
-        }
-        let publishedAt = payload.published_at.flatMap(Self.parseISO8601Date)
-        let title = payload.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return AppReleaseInfo(
-            version: version.displayString,
-            tagName: payload.tag_name,
-            title: title.flatMap { $0.isEmpty ? nil : $0 } ?? payload.tag_name,
-            body: payload.body ?? "",
-            htmlURL: payload.html_url,
-            downloadURL: downloadURL,
-            publishedAt: publishedAt
-        )
-    }
-
     private func makeRateLimitError(from response: HTTPURLResponse) -> AppUpdateError {
         let current = now()
         var resetDates: [Date] = []
@@ -228,13 +170,6 @@ struct GitHubReleaseClient {
         return nil
     }
 
-    private static func parseISO8601Date(_ value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        return ISO8601DateFormatter().date(from: value)
-    }
-
     private static func parseHTTPDate(_ value: String) -> Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -253,25 +188,4 @@ private struct StaticReleasePayload: Decodable {
     let html_url: URL
     let download_url: URL
     let sha256: String?
-}
-
-private struct GitHubReleasePayload: Decodable {
-    struct Asset: Decodable {
-        let name: String
-        let browserDownloadURL: URL
-
-        private enum CodingKeys: String, CodingKey {
-            case name
-            case browserDownloadURL = "browser_download_url"
-        }
-    }
-
-    let tag_name: String
-    let name: String?
-    let body: String?
-    let html_url: URL
-    let published_at: String?
-    let prerelease: Bool?
-    let draft: Bool?
-    let assets: [Asset]?
 }

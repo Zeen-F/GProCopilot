@@ -130,7 +130,7 @@ final class AppUpdateService: ObservableObject {
             if case AppUpdateError.rateLimited(let resetAt) = error {
                 defaults.set(resetAt, forKey: AppPreferenceKey.updateRateLimitUntil)
                 logger.log(.warn, module: "Update",
-                           "GitHub API 服务端限流，\(Self.logDate(resetAt)) 前暂停自动检查")
+                           "更新服务触发限流，\(Self.logDate(resetAt)) 前暂停自动检查")
             } else {
                 logger.log(.warn, module: "Update",
                            "检查更新失败：\(Self.logMessage(for: error))")

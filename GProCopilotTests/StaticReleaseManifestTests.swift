@@ -19,7 +19,7 @@ final class StaticReleaseManifestTests: XCTestCase {
         HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
     }
 
-    func testStaticManifestParsesHashWithoutAPIRequest() async throws {
+    func testStaticManifestParsesHashFromSingleRequest() async throws {
         var urls: [URL] = []
         let data = try manifest()
         let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { request in
@@ -31,26 +31,37 @@ final class StaticReleaseManifestTests: XCTestCase {
         XCTAssertEqual(release?.body, "## 更新\n原文")
         XCTAssertEqual(release?.sha256, String(repeating: "ab", count: 32))
         XCTAssertEqual(release?.downloadURL.lastPathComponent, "app.dmg")
-        XCTAssertEqual(urls.map(\.host), ["github.com"])
+        XCTAssertEqual(urls, [GitHubReleaseClient.latestReleaseURL])
         XCTAssertEqual(client.makeRequest().cachePolicy, .reloadIgnoringLocalCacheData)
     }
 
-    func test404FallsBackToAPIWithNoHash() async throws {
-        var hosts: [String] = []
-        let data = Data("""
-        {"tag_name":"v1.0.6","html_url":"https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6"}
-        """.utf8)
-        let client = GitHubReleaseClient(currentVersion: "1", fetch: { request in
-            hosts.append(request.url!.host!)
-            return (data, self.response(request.url!, hosts.count == 1 ? 404 : 200))
+    func testStaticManifestWithoutHashParsesWithNilHash() async throws {
+        let data = try manifest(["sha256": NSNull()])
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { request in
+            (data, self.response(request.url!, 200))
         })
         let release = try await client.fetchLatestRelease()
-        XCTAssertEqual(hosts, ["github.com", "api.github.com"])
         XCTAssertEqual(release?.version, "1.0.6")
         XCTAssertNil(release?.sha256)
     }
 
-    func testNon404FailuresNeverFallback() async throws {
+    func test404ThrowsWithoutFallbackRequest() async throws {
+        var urls: [URL] = []
+        let client = GitHubReleaseClient(currentVersion: "1", fetch: { request in
+            urls.append(request.url!)
+            return (Data(), self.response(request.url!, 404))
+        })
+        do {
+            _ = try await client.fetchLatestRelease()
+            XCTFail("404 应直接抛错")
+        } catch let error as AppUpdateError {
+            XCTAssertEqual(error, .httpStatus(404))
+        }
+        XCTAssertEqual(urls, [GitHubReleaseClient.latestReleaseURL])
+        XCTAssertEqual(urls.count, 1)
+    }
+
+    func testInvalidResponsesFailWithoutRetry() async throws {
         for (code, data) in [(500, try manifest()), (200, Data("broken".utf8)),
                              (200, try manifest(["sha256": "invalid"])),
                              (200, try manifest(["schema_version": 2])),
@@ -69,7 +80,7 @@ final class StaticReleaseManifestTests: XCTestCase {
         }
     }
 
-    func testNetworkFailureNeverFallback() async {
+    func testNetworkFailureFailsWithoutRetry() async {
         var requests = 0
         let client = GitHubReleaseClient(currentVersion: "1", fetch: { _ in
             requests += 1
@@ -79,7 +90,7 @@ final class StaticReleaseManifestTests: XCTestCase {
         catch { XCTAssertEqual(requests, 1) }
     }
 
-    func testManualStaticCheckClearsFutureAPICooldown() async throws {
+    func testManualStaticCheckClearsFutureRateLimitCooldown() async throws {
         let suite = "StaticManifest.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

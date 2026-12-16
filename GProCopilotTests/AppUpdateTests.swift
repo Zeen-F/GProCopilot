@@ -66,29 +66,26 @@ private func updateTestResponse(statusCode: Int = 200,
                     headerFields: headers)!
 }
 
-private func updateTestReleaseData(
+private func updateTestManifestData(
     tag: String = "v1.0.6",
-    name: String = "GPro Copilot 1.0.6",
+    version: String = "1.0.6",
+    title: String = "GPro Copilot 1.0.6",
     body: String = "修复若干问题\n提升连接稳定性",
     htmlURL: String = "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6",
-    assets: [[String: Any]]? = [[
-        "name": "GProCopilot-1.0.6.dmg",
-        "browser_download_url": "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg"
-    ]],
-    draft: Bool = false,
-    prerelease: Bool = false
+    downloadURL: String = "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg",
+    sha256: String? = String(repeating: "a", count: 64)
 ) -> Data {
     var object: [String: Any] = [
+        "schema_version": 1,
         "tag_name": tag,
-        "name": name,
+        "version": version,
+        "title": title,
         "body": body,
         "html_url": htmlURL,
-        "published_at": "2026-12-15T08:00:00Z",
-        "prerelease": prerelease,
-        "draft": draft
+        "download_url": downloadURL
     ]
-    if let assets {
-        object["assets"] = assets
+    if let sha256 {
+        object["sha256"] = sha256
     }
     return try! JSONSerialization.data(withJSONObject: object)
 }
@@ -151,7 +148,7 @@ final class AppUpdateTests: XCTestCase {
                              now: @escaping () -> Date = Date.init,
                              openURL: @escaping (URL) -> Void = { _ in },
                              fetch: @escaping GitHubReleaseClient.Fetcher) -> AppUpdateService {
-        let client = GitHubReleaseClient(currentVersion: currentVersion, latestURL: GitHubReleaseClient.apiReleaseURL, now: now, fetch: fetch)
+        let client = GitHubReleaseClient(currentVersion: currentVersion, now: now, fetch: fetch)
         return AppUpdateService(currentVersion: currentVersion,
                                 client: client,
                                 defaults: defaults,
@@ -231,11 +228,10 @@ final class AppUpdateTests: XCTestCase {
 
     // MARK: - GitHubReleaseClient
 
-    func testClientParsesReleasePrefersDMGAndSendsContractHeaders() async throws {
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
+    func testClientParsesStaticManifestAndSendsContractHeaders() async throws {
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { request in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
         })
@@ -250,41 +246,25 @@ final class AppUpdateTests: XCTestCase {
                        "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6")
         XCTAssertEqual(info.downloadURL.absoluteString,
                        "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg")
-        XCTAssertEqual(info.publishedAt, ISO8601DateFormatter().date(from: "2026-12-15T08:00:00Z"))
+        XCTAssertEqual(info.sha256, String(repeating: "a", count: 64))
+        XCTAssertNil(info.publishedAt)
         XCTAssertEqual(recorder.count, 1)
         XCTAssertEqual(recorder.firstName, "GProCopilot/1.0.5")
 
         let request = client.makeRequest()
-        XCTAssertEqual(request.url?.absoluteString,
-                       "https://api.github.com/repos/silence1422/GProCopilot/releases/latest")
+        XCTAssertEqual(request.url, GitHubReleaseClient.latestReleaseURL)
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertEqual(request.timeoutInterval, 10, accuracy: 0.01)
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "X-GitHub-Api-Version"), "2022-11-28")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-GitHub-Api-Version"))
         XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "GProCopilot/1.0.5")
     }
 
-    func testClientFallsBackToReleaseHTMLWithoutDMGAsset() async throws {
-        let data = updateTestReleaseData(assets: [
-            ["name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"]
-        ])
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
-            (data, updateTestResponse())
-        })
-        let fetched = try await client.fetchLatestRelease()
-        let info = try XCTUnwrap(fetched)
-        XCTAssertEqual(info.downloadURL.absoluteString,
-                       "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6")
-    }
-
-    func testClientSkipsDraftAndPrereleaseReleases() async throws {
-        let payloads = [
-            updateTestReleaseData(draft: true),
-            updateTestReleaseData(prerelease: true),
-            updateTestReleaseData(tag: "v1.1.0-beta.1")
-        ]
-        for data in payloads {
-            let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+    func testClientSkipsPrereleaseManifests() async throws {
+        for (tag, version) in [("v1.1.0-beta.1", "1.1.0-beta.1"),
+                               ("v1.1.0-rc.1", "1.1.0-rc.1")] {
+            let data = updateTestManifestData(tag: tag, version: version)
+            let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
                 (data, updateTestResponse())
             })
             let info = try await client.fetchLatestRelease()
@@ -293,8 +273,8 @@ final class AppUpdateTests: XCTestCase {
     }
 
     func testClientRejectsInvalidTag() async throws {
-        let data = updateTestReleaseData(tag: "not-a-version")
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+        let data = updateTestManifestData(tag: "not-a-version")
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
             (data, updateTestResponse())
         })
         do {
@@ -307,16 +287,16 @@ final class AppUpdateTests: XCTestCase {
 
     func testClientParsesRateLimitRetryAfterAndResetHeaders() async throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
 
-        let retryClient = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { _ in
+        let retryClient = GitHubReleaseClient(currentVersion: "1.0.5", now: { now }, fetch: { _ in
             (data, updateTestResponse(statusCode: 403, headers: ["Retry-After": "120"]))
         })
         await assertRateLimitError(retryClient, resetAt: now.addingTimeInterval(120))
 
         let resetEpoch: TimeInterval = 1_700_003_600
-        let resetClient = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, now: { now }, fetch: { _ in
-            (data, updateTestResponse(statusCode: 403, headers: ["X-RateLimit-Reset": "\(Int(resetEpoch))"]))
+        let resetClient = GitHubReleaseClient(currentVersion: "1.0.5", now: { now }, fetch: { _ in
+            (data, updateTestResponse(statusCode: 429, headers: ["X-RateLimit-Reset": "\(Int(resetEpoch))"]))
         })
         await assertRateLimitError(resetClient, resetAt: Date(timeIntervalSince1970: resetEpoch))
     }
@@ -329,14 +309,14 @@ final class AppUpdateTests: XCTestCase {
 
         let recorder = UpdateTestRequestRecorder()
         let response = updateTestResponse()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         StubUpdateURLProtocol.setHandler { request in
             recorder.record(request)
             return (response, data)
         }
         defer { StubUpdateURLProtocol.setHandler(nil) }
 
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, session: session)
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", session: session)
         let info = try await client.fetchLatestRelease()
         XCTAssertEqual(info?.version, "1.0.6")
         XCTAssertEqual(recorder.firstName, "GProCopilot/1.0.5")
@@ -369,7 +349,7 @@ final class AppUpdateTests: XCTestCase {
         defaults.set(false, forKey: AppPreferenceKey.updateAutoCheckEnabled)
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
@@ -388,7 +368,7 @@ final class AppUpdateTests: XCTestCase {
         defaults.set(false, forKey: AppPreferenceKey.updateAutoCheckEnabled)
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
@@ -414,7 +394,7 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, now: { now }, fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
@@ -436,7 +416,7 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
@@ -457,7 +437,7 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let sameVersion = updateTestReleaseData(tag: "v1.0.5")
+        let sameVersion = updateTestManifestData(tag: "v1.0.5", version: "1.0.5")
         let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
             recorder.record(request)
             return (sameVersion, updateTestResponse())
@@ -500,7 +480,7 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { request in
             recorder.record(request)
             if recorder.count == 1 {
@@ -531,7 +511,7 @@ final class AppUpdateTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 2_000_000)
         let defaults = makeDefaults()
         let logger = try makeLogger()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, now: { now }, fetch: { _ in
             (data, updateTestResponse(statusCode: 403, headers: ["Retry-After": "120"]))
         })
@@ -541,10 +521,29 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertNotNil(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil) as? Date)
     }
 
-    func testServiceDraftReleaseIsSkipped() async throws {
+    func testServiceRateLimitLogUsesServiceNeutralWording() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
         let defaults = makeDefaults()
         let logger = try makeLogger()
-        let data = updateTestReleaseData(draft: true)
+        let data = updateTestManifestData()
+        let service = makeService(defaults: defaults, logger: logger, now: { now }, fetch: { _ in
+            (data, updateTestResponse(statusCode: 429, headers: ["Retry-After": "120"]))
+        })
+        let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("UpdateLog-\(UUID()).log")
+        addTeardownBlock { try? FileManager.default.removeItem(at: exportURL) }
+
+        await service.checkForUpdates(userInitiated: false)
+        try logger.exportLog(to: exportURL)
+        let log = try String(contentsOf: exportURL, encoding: .utf8)
+        XCTAssertTrue(log.contains("更新服务触发限流"))
+        XCTAssertTrue(log.contains("前暂停自动检查"))
+        XCTAssertFalse(log.contains("GitHub API"))
+    }
+
+    func testServicePrereleaseManifestReportsUpToDate() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestManifestData(tag: "v1.1.0-beta.1", version: "1.1.0-beta.1")
         let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
             (data, updateTestResponse())
         })
@@ -559,7 +558,7 @@ final class AppUpdateTests: XCTestCase {
         var currentDate = Date(timeIntervalSince1970: 2_000_000)
         let defaults = makeDefaults()
         let logger = try makeLogger()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let service = makeService(defaults: defaults, logger: logger, now: { currentDate }, fetch: { _ in
             (data, updateTestResponse())
         })
@@ -593,7 +592,7 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let counter = UpdateTestCounter()
-        let data = updateTestReleaseData()
+        let data = updateTestManifestData()
         let response = updateTestResponse()
         let service = makeService(defaults: defaults, logger: logger, fetch: { _ in
             counter.increment()
@@ -718,8 +717,8 @@ final class AppUpdateTests: XCTestCase {
     func testManualCheckPresentsReleaseNotesWhenUpdateAvailable() async throws {
         let defaults = makeDefaults()
         let logger = try makeLogger()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
             (data, updateTestResponse())
         })
         let service = AppUpdateService(currentVersion: "1.0.5",
@@ -752,8 +751,8 @@ final class AppUpdateTests: XCTestCase {
     func testAutomaticCheckDoesNotPresentReleaseNotes() async throws {
         let defaults = makeDefaults()
         let logger = try makeLogger()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
             (data, updateTestResponse())
         })
         let service = AppUpdateService(currentVersion: "1.0.5",
@@ -784,8 +783,8 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let urlRecorder = UpdateTestURLRecorder()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { _ in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
             (data, updateTestResponse())
         })
         let service = AppUpdateService(currentVersion: "1.0.5",
@@ -821,8 +820,8 @@ final class AppUpdateTests: XCTestCase {
         let defaults = makeDefaults()
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { request in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
         })
@@ -858,8 +857,8 @@ final class AppUpdateTests: XCTestCase {
         let logger = try makeLogger()
         let recorder = UpdateTestRequestRecorder()
         let urlRecorder = UpdateTestURLRecorder()
-        let data = updateTestReleaseData()
-        let client = GitHubReleaseClient(currentVersion: "1.0.5", latestURL: GitHubReleaseClient.apiReleaseURL, fetch: { request in
+        let data = updateTestManifestData()
+        let client = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { request in
             recorder.record(request)
             return (data, updateTestResponse())
         })
