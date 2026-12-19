@@ -55,12 +55,11 @@ enum MonitorModelRegistry {
         edidIdentifier: "XMI27B3",
         subtitle: "4K Mini LED Monitor")
 
-    /// EDID 尚未确认的预留机型，不参与自动匹配。
     static let gPro32U2026 = MonitorModel(
         id: "G Pro 32U 2026",
         displayName: "G Pro 32U 2026",
-        edidIdentifier: nil,
-        subtitle: nil)
+        edidIdentifier: "XMI300A",
+        subtitle: "4K Mini LED Monitor")
 
     static let unidentified = MonitorModel(
         id: "Unknown",

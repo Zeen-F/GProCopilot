@@ -59,12 +59,26 @@ final class MonitorModelRegistryTests: XCTestCase {
                      "读取失败不能生成未知机型档案")
     }
 
-    func testGPro32U2026IsReservedWithoutSpeculativeEDIDMapping() {
-        let reserved = MonitorModelRegistry.model(forID: "G Pro 32U 2026")
-        XCTAssertNotNil(reserved, "32U 条目应保留在注册表中")
-        XCTAssertNil(reserved?.edidIdentifier, "32U 的 EDID 尚未确认，不能编造")
-        XCTAssertFalse(MonitorModelRegistry.matchedModels.contains { $0.id == "G Pro 32U 2026" },
-                       "未验证的条目不能参与 EDID 匹配")
+    func testXMI300AMapsToGPro32U2026() {
+        let result = MonitorEDIDReadResult.available(
+            identity(manufacturer: "XMI", productID: 0x300A))
+        let resolution = MonitorModelRegistry.resolve(result)
+
+        guard case .identified(let model, let identifier) = resolution else {
+            return XCTFail("XMI300A 应解析为已知机型")
+        }
+        XCTAssertEqual(identifier, "XMI300A")
+        XCTAssertEqual(model.id, "G Pro 32U 2026")
+        XCTAssertEqual(model.displayName, "G Pro 32U 2026")
+
+        let profile = MonitorProfile.make(from: result)
+        XCTAssertEqual(profile?.modelID, "G Pro 32U 2026")
+        XCTAssertEqual(profile?.safeDisplayName, "G Pro 32U 2026")
+    }
+
+    func testGPro32U2026ParticipatesInEDIDMatching() {
+        XCTAssertTrue(MonitorModelRegistry.matchedModels.contains { $0.id == "G Pro 32U 2026" },
+                      "已验证 EDID 的机型应参与匹配")
     }
 
     // MARK: - Parsing existing macOS attributes
