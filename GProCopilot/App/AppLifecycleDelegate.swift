@@ -176,7 +176,7 @@ struct AppLifecycleEnvironment {
 
 /// 应用生命周期代理：应用启动即初始化状态栏、主窗口托管与登录自启分流。
 @MainActor
-final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
+final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private(set) static weak var shared: AppLifecycleDelegate?
 
     private(set) var isTerminating = false
@@ -220,7 +220,9 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         if !Self.isRunningTests {
             NSApp.mainMenu = AppMainMenu.make(
                 settingsTarget: self,
-                settingsAction: #selector(openSettingsMenuItem(_:))
+                settingsAction: #selector(openSettingsMenuItem(_:)),
+                pageTarget: self,
+                pageAction: #selector(openPageMenuItem(_:))
             )
         }
 
@@ -239,6 +241,38 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettingsMenuItem(_ sender: Any?) {
         openSettings()
+    }
+
+    @objc func openPageMenuItem(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let page = NativePage(rawValue: rawValue) else { return }
+        openPage(page)
+    }
+
+    /// 从主菜单跳转页面：先写入目标页再唤起主窗口；未连接时拒绝需要连接的页面。
+    func openPage(_ page: NativePage) {
+        guard let state = appState else { return }
+        guard !page.needsConnection || state.isConnected else { return }
+        // 直接更新 activeNativePage，避免依赖 AppRootView 消费请求造成菜单勾选滞后。
+        state.selectPage(page)
+        environment.mainWindowPresenter.showMainWindow()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(openSettingsMenuItem(_:)) {
+            return true
+        }
+        guard menuItem.action == #selector(openPageMenuItem(_:)),
+              let rawValue = menuItem.representedObject as? String,
+              let page = NativePage(rawValue: rawValue) else {
+            return true
+        }
+        guard let state = appState else {
+            menuItem.state = .off
+            return false
+        }
+        menuItem.state = state.activeNativePage == page ? .on : .off
+        return !page.needsConnection || state.isConnected
     }
 
     private func presentLaunchUI(for mode: AppLaunchMode, state: AppState) {

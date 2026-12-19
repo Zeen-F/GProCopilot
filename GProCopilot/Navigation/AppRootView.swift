@@ -3,8 +3,17 @@ import SwiftUI
 struct AppRootView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.colorScheme) private var colorScheme
-    @State private var selection: NativePage? = .overview
     @State private var windowLayoutClass: WindowLayoutClass = .regular
+
+    private var selection: Binding<NativePage?> {
+        Binding(
+            get: { state.activeNativePage },
+            set: { newValue in
+                guard let page = newValue else { return }
+                state.selectPage(page)
+            }
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -23,24 +32,10 @@ struct AppRootView: View {
             windowLayoutClass = newClass
         }
         .modifier(AppWindowChrome())
-        .onChange(of: state.requestedNativePage, initial: true) {
-            guard let page = state.requestedNativePage else { return }
-            selection = page
-            state.requestedNativePage = nil
-        }
-        .onAppear { state.onNativePageAppear(selection ?? .overview) }
-        .onChange(of: selection) {
-            guard let page = selection else { return }
-            if page.needsConnection && !state.isConnected {
-                selection = .overview
-                return
-            }
-            state.onNativePageAppear(page)
-        }
+        .onAppear { state.onNativePageAppear(state.activeNativePage) }
         .onChange(of: state.isConnected) {
-            guard let page = selection, !state.isConnected,
-                  page.needsConnection else { return }
-            selection = .overview
+            guard state.activeNativePage.needsConnection, !state.isConnected else { return }
+            state.selectPage(.overview)
         }
         .alert("预设与自动任务", isPresented: Binding(
             get: { state.presetError != nil },
@@ -58,7 +53,7 @@ struct AppRootView: View {
 
     private var mainContent: some View {
         NavigationSplitView {
-            AppSidebar(selection: $selection)
+            AppSidebar(selection: selection)
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -88,19 +83,10 @@ struct AppRootView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        Group {
-            if let selection {
-                detailView(for: selection)
-                    .id(selection)
-                    .transition(.opacity)
-            } else {
-                Text("请选择一个页面")
-                    .font(AppTypography.pageSubtitle)
-                    .foregroundStyle(AppColors.secondaryText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: selection)
+        detailView(for: state.activeNativePage)
+            .id(state.activeNativePage)
+            .transition(.opacity)
+            .animation(.easeInOut(duration: 0.18), value: state.activeNativePage)
     }
 
     @ViewBuilder

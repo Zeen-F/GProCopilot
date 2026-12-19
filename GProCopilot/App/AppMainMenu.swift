@@ -4,12 +4,19 @@ import AppKit
 enum AppMainMenu {
     static let appName = "GPro Copilot"
 
-    static func make(settingsTarget: AnyObject?, settingsAction: Selector) -> NSMenu {
+    /// 主菜单中的页面导航顺序与快捷键编号一一对应（设置页由 ⌘, 承担）。
+    static let navigablePages: [NativePage] = NativePage.allCases.filter { $0 != .settings }
+
+    static func make(settingsTarget: AnyObject?, settingsAction: Selector,
+                     pageTarget: AnyObject?, pageAction: Selector) -> NSMenu {
         let mainMenu = NSMenu(title: "Main")
         mainMenu.addItem(topLevelItem(title: appName,
                                       submenu: makeAppMenu(settingsTarget: settingsTarget,
                                                            settingsAction: settingsAction)))
         mainMenu.addItem(topLevelItem(title: "编辑", submenu: makeEditMenu()))
+        mainMenu.addItem(topLevelItem(title: "前往",
+                                      submenu: makeNavigateMenu(pageTarget: pageTarget,
+                                                                pageAction: pageAction)))
         mainMenu.addItem(topLevelItem(title: "窗口", submenu: makeWindowMenu()))
         return mainMenu
     }
@@ -88,6 +95,18 @@ enum AppMainMenu {
         selectAll.keyEquivalentModifierMask = [.command]
         menu.addItem(selectAll)
 
+        return menu
+    }
+
+    private static func makeNavigateMenu(pageTarget: AnyObject?, pageAction: Selector) -> NSMenu {
+        let menu = NSMenu(title: "前往")
+        for (index, page) in navigablePages.enumerated() {
+            let item = NSMenuItem(title: page.title, action: pageAction, keyEquivalent: "\(index + 1)")
+            item.keyEquivalentModifierMask = [.command]
+            item.target = pageTarget
+            item.representedObject = page.rawValue
+            menu.addItem(item)
+        }
         return menu
     }
 

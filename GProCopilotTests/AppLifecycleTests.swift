@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import SwiftUI
 import XCTest
 @testable import GProCopilot
 
@@ -331,7 +332,7 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertTrue(presented.first === state)
 
         controller.showSettings()
-        XCTAssertEqual(state.requestedNativePage, .settings)
+        XCTAssertEqual(state.activeNativePage, .settings)
         XCTAssertEqual(dockVisibility, [true, true])
         XCTAssertEqual(activations, 2)
         XCTAssertEqual(presented.count, 2)
@@ -380,9 +381,10 @@ final class AppLifecycleTests: XCTestCase {
     func testAppMainMenuBuildsSettingsEntryWithTargetAndCommandShortcut() {
         let target = NSObject()
         let action = #selector(AppLifecycleDelegate.openSettingsMenuItem(_:))
-        let menu = AppMainMenu.make(settingsTarget: target, settingsAction: action)
+        let menu = AppMainMenu.make(settingsTarget: target, settingsAction: action,
+                                    pageTarget: nil, pageAction: NSSelectorFromString("openPage:"))
 
-        XCTAssertEqual(menu.items.map(\.title), ["GPro Copilot", "编辑", "窗口"])
+        XCTAssertEqual(menu.items.map(\.title), ["GPro Copilot", "编辑", "前往", "窗口"])
         let appMenu = try! XCTUnwrap(menu.items[0].submenu)
         let settings = try! XCTUnwrap(appMenu.items.first { $0.keyEquivalent == "," })
         XCTAssertEqual(settings.title, "设置…")
@@ -412,7 +414,9 @@ final class AppLifecycleTests: XCTestCase {
 
     func testAppMainMenuProvidesStandardEditShortcuts() {
         let menu = AppMainMenu.make(settingsTarget: nil,
-                                    settingsAction: NSSelectorFromString("openSettings:"))
+                                    settingsAction: NSSelectorFromString("openSettings:"),
+                                    pageTarget: nil,
+                                    pageAction: NSSelectorFromString("openPage:"))
         let edit = try! XCTUnwrap(menu.items.first { $0.title == "编辑" }?.submenu)
 
         let expected: [(String, String, String, NSEvent.ModifierFlags)] = [
@@ -434,7 +438,9 @@ final class AppLifecycleTests: XCTestCase {
 
     func testAppMainMenuProvidesStandardWindowShortcuts() {
         let menu = AppMainMenu.make(settingsTarget: nil,
-                                    settingsAction: NSSelectorFromString("openSettings:"))
+                                    settingsAction: NSSelectorFromString("openSettings:"),
+                                    pageTarget: nil,
+                                    pageAction: NSSelectorFromString("openPage:"))
         let window = try! XCTUnwrap(menu.items.first { $0.title == "窗口" }?.submenu)
 
         let close = try! XCTUnwrap(window.items.first { $0.title == "关闭" })
@@ -446,6 +452,171 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(NSStringFromSelector(try! XCTUnwrap(minimize.action)), "performMiniaturize:")
         XCTAssertEqual(minimize.keyEquivalent, "m")
         XCTAssertEqual(minimize.keyEquivalentModifierMask, [.command])
+    }
+
+    func testAppMainMenuProvidesPageNavigationShortcuts() {
+        let target = NSObject()
+        let action = #selector(AppLifecycleDelegate.openPageMenuItem(_:))
+        let menu = AppMainMenu.make(settingsTarget: nil,
+                                    settingsAction: NSSelectorFromString("openSettings:"),
+                                    pageTarget: target,
+                                    pageAction: action)
+        let navigate = try! XCTUnwrap(menu.items.first { $0.title == "前往" }?.submenu)
+
+        let expectedPages: [(NativePage, String, String)] = [
+            (.overview, "概览", "1"),
+            (.picture, "显示", "2"),
+            (.audio, "声音", "3"),
+            (.game, "游戏", "4"),
+            (.light, "氛围灯", "5"),
+            (.automation, "自动化", "6"),
+        ]
+        XCTAssertEqual(navigate.items.count, expectedPages.count)
+        for (index, expected) in expectedPages.enumerated() {
+            let item = navigate.items[index]
+            XCTAssertEqual(item.title, expected.1)
+            XCTAssertEqual(item.keyEquivalent, expected.2)
+            XCTAssertEqual(item.keyEquivalentModifierMask, [.command])
+            XCTAssertTrue(item.target === target)
+            XCTAssertEqual(item.action, action)
+            XCTAssertEqual(item.representedObject as? String, expected.0.rawValue)
+        }
+    }
+
+    func testDelegateOpenPageMenuItemShowsMainWindowAndNavigates() {
+        let defaults = makeDefaults()
+        let (logger, _) = try! makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let delegate = AppLifecycleDelegate(environment: environment)
+        delegate.configure(state: state)
+
+        let item = NSMenuItem(title: "自动化",
+                              action: #selector(AppLifecycleDelegate.openPageMenuItem(_:)),
+                              keyEquivalent: "6")
+        item.representedObject = NativePage.automation.rawValue
+        delegate.openPageMenuItem(item)
+
+        XCTAssertEqual(state.activeNativePage, .automation)
+        XCTAssertTrue(delegate.validateMenuItem(item))
+        XCTAssertEqual(item.state, .on)
+        XCTAssertEqual(presenter.showMainWindowCalls, 1)
+    }
+
+    func testDelegateRejectsConnectionDependentPageWhenDisconnected() {
+        let defaults = makeDefaults()
+        let (logger, _) = try! makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let delegate = AppLifecycleDelegate(environment: environment)
+        delegate.configure(state: state)
+
+        let item = NSMenuItem(title: "声音",
+                              action: #selector(AppLifecycleDelegate.openPageMenuItem(_:)),
+                              keyEquivalent: "3")
+        item.representedObject = NativePage.audio.rawValue
+        delegate.openPageMenuItem(item)
+
+        XCTAssertEqual(state.activeNativePage, .overview)
+        XCTAssertEqual(presenter.showMainWindowCalls, 0)
+    }
+
+
+    func testDelegateOpenPageSynchronizesActivePageWithAndWithoutRootView() async throws {
+        let defaults = makeDefaults()
+        let (logger, _) = try! makeLogger()
+        let session = RecordingMonitorSession()
+        let state = AppState(session: session,
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let delegate = AppLifecycleDelegate(environment: environment)
+        delegate.configure(state: state)
+
+        func menuItem(_ page: NativePage, key: String = "") -> NSMenuItem {
+            let item = NSMenuItem(title: page.title,
+                                  action: #selector(AppLifecycleDelegate.openPageMenuItem(_:)),
+                                  keyEquivalent: key)
+            item.representedObject = page.rawValue
+            return item
+        }
+
+        // 未挂载 AppRootView 时，菜单动作也必须同步更新单一数据源。
+        let automationItem = menuItem(.automation, key: "6")
+        delegate.openPageMenuItem(automationItem)
+        XCTAssertEqual(state.activeNativePage, .automation)
+        XCTAssertTrue(delegate.validateMenuItem(automationItem))
+        XCTAssertEqual(automationItem.state, .on)
+
+        // 挂载 AppRootView 后，菜单切换仍应立刻生效，且不依赖视图消费请求。
+        let host = NSHostingView(rootView: AppRootView().environmentObject(state))
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        host.layoutSubtreeIfNeeded()
+        defer { host.removeFromSuperview() }
+
+        await session.setConnected()
+        let deadline = Date().addingTimeInterval(2)
+        while !state.isConnected && Date() < deadline { await Task.yield() }
+        XCTAssertTrue(state.isConnected)
+
+        let audioItem = menuItem(.audio, key: "3")
+        delegate.openPageMenuItem(audioItem)
+        XCTAssertEqual(state.activeNativePage, .audio)
+        XCTAssertTrue(delegate.validateMenuItem(audioItem))
+        XCTAssertEqual(audioItem.state, .on)
+        XCTAssertTrue(delegate.validateMenuItem(automationItem))
+        XCTAssertEqual(automationItem.state, .off)
+    }
+
+    func testDelegateMenuItemValidationDependencyAndCurrentPageState() async {
+        let defaults = makeDefaults()
+        let (logger, _) = try! makeLogger()
+        let session = RecordingMonitorSession()
+        let state = AppState(session: session,
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let delegate = AppLifecycleDelegate(environment: environment)
+        delegate.configure(state: state)
+
+        func menuItem(_ page: NativePage) -> NSMenuItem {
+            let item = NSMenuItem(title: page.title,
+                                  action: #selector(AppLifecycleDelegate.openPageMenuItem(_:)),
+                                  keyEquivalent: "")
+            item.representedObject = page.rawValue
+            return item
+        }
+
+        let overviewItem = menuItem(.overview)
+        let audioItem = menuItem(.audio)
+        let automationItem = menuItem(.automation)
+        XCTAssertTrue(delegate.validateMenuItem(overviewItem))
+        XCTAssertFalse(delegate.validateMenuItem(audioItem))
+        XCTAssertTrue(delegate.validateMenuItem(automationItem))
+
+        state.onNativePageAppear(.automation)
+        XCTAssertTrue(delegate.validateMenuItem(automationItem))
+        XCTAssertTrue(delegate.validateMenuItem(overviewItem))
+        XCTAssertEqual(automationItem.state, .on)
+        XCTAssertEqual(overviewItem.state, .off)
+
+        await session.setConnected()
+        let deadline = Date().addingTimeInterval(2)
+        while !state.isConnected && Date() < deadline { await Task.yield() }
+        XCTAssertTrue(state.isConnected)
+        state.onNativePageAppear(.audio)
+        XCTAssertTrue(delegate.validateMenuItem(audioItem))
+        XCTAssertTrue(delegate.validateMenuItem(automationItem))
+        XCTAssertEqual(audioItem.state, .on)
+        XCTAssertEqual(automationItem.state, .off)
     }
 
     // MARK: - AppLaunchModeResolver

@@ -157,13 +157,14 @@ final class AppStateTests: XCTestCase {
 
         let state = makeState(RecordingMonitorSession())
         state.navigate(to: .settings)
-        XCTAssertEqual(state.requestedNativePage, .settings)
+        XCTAssertEqual(state.activeNativePage, .settings)
         state.navigate(to: .automation)
-        XCTAssertEqual(state.requestedNativePage, .automation)
+        XCTAssertEqual(state.activeNativePage, .automation)
+        // 未连接时，需要连接的页面立即回退到概览，而不是留下待消费请求。
         state.navigate(to: .audio)
-        XCTAssertEqual(state.requestedNativePage, .audio)
+        XCTAssertEqual(state.activeNativePage, .overview)
         state.navigate(to: .light)
-        XCTAssertEqual(state.requestedNativePage, .light)
+        XCTAssertEqual(state.activeNativePage, .overview)
     }
 
     // MARK: - 刷新节流与生命周期

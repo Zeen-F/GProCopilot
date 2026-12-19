@@ -34,8 +34,7 @@ final class AppState: ObservableObject {
     /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
     private(set) var hasReceivedInitialSnapshot = false
     @Published private(set) var loadingPages: Set<String> = []
-    private(set) var activeNativePage: NativePage = .overview
-    @Published var requestedNativePage: NativePage?
+    @Published private(set) var activeNativePage: NativePage = .overview
     @Published var menuBarPanelVisible = false
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var sourceSwitchError: String?
@@ -670,8 +669,18 @@ final class AppState: ObservableObject {
 
     // MARK: - 页面刷新（统一走 ControlPipeline）
 
+    /// 兼容入口：与侧边栏、主菜单共用同一个同步页面状态源。
     func navigate(to page: NativePage) {
-        requestedNativePage = page
+        selectPage(page)
+    }
+
+    /// 侧边栏与主菜单共用的页面切换入口：当前页以 `activeNativePage` 为单一数据源，
+    /// 需要连接的页面在未连接时回退到概览。
+    func selectPage(_ page: NativePage) {
+        let target = page.needsConnection && !isConnected ? .overview : page
+        guard activeNativePage != target else { return }
+        activeNativePage = target
+        refreshActivePage()
     }
 
     func onNativePageAppear(_ page: NativePage) {
@@ -1131,7 +1140,7 @@ final class AppState: ObservableObject {
                 await presets.applyProfile(id: id)
             }
             if edit, presets.profileError == nil {
-                requestedNativePage = .picture
+                selectPage(.picture)
             }
         }
     }
