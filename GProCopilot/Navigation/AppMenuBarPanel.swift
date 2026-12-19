@@ -211,7 +211,13 @@ struct AppMenuBarPanel: View {
                 value: state.monitorVolume,
                 isEnabled: state.monitorControlAllowed,
                 onIconTap: { state.setMonitorMuted(!(state.monitorMuted ?? false)) },
-                iconAccessibilityLabel: state.monitorMuted == true ? "取消静音" : "静音"
+                iconAccessibilityLabel: state.monitorMuted == true ? "取消静音" : "静音",
+                onLiveChange: { value in
+                    state.setMonitorVolume(value, live: true)
+                },
+                liveThrottleInterval: 0.06,
+                onEditingBegan: { state.beginMonitorVolumeDrag() },
+                onEditingEnded: { state.endMonitorVolumeDrag() }
             ) { value in
                 state.setMonitorVolume(value)
             }

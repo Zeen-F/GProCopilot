@@ -84,6 +84,9 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     func setSettings(_ values: [String: String]) { settings = values }
     func setSystemSettings(_ values: [String: String]) { systemSettings = values }
     func setDeviceState(_ value: MonitorDeviceState) { deviceState = value }
+    func emitDeviceState(_ state: MonitorDeviceState, source: String = "device") {
+        for c in subscribers.values { c.yield(.deviceState(state, source: source)) }
+    }
     func setFailWrites(_ value: Bool) { failWrites = value }
     func subscribe() async -> AsyncStream<MonitorSessionEvent> {
         let id = UUID()

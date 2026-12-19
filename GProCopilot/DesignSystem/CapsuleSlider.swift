@@ -79,7 +79,7 @@ struct CapsuleSlider: View {
         .onChange(of: canEdit) { _, allowed in
             if !allowed { cancelEditing() }
         }
-        .onDisappear { cancelEditing() }
+        .onDisappear { cancelEditing(commitPending: true) }
     }
 
     // MARK: - 轨道
@@ -235,9 +235,17 @@ struct CapsuleSlider: View {
         }
     }
 
-    private func cancelEditing() {
-        if editing.cancel() {
-            onEditingEnded?()
+    private func cancelEditing(commitPending: Bool = false) {
+        guard editing.isDragging else { return }
+        let commitValue = editing.value.map { Int($0.rounded()) }
+        let shouldCommit = commitPending
+            && (editing.hasLiveWrite || (commitValue != nil && commitValue != value))
+        editing.cancel()
+        onEditingEnded?()
+        if shouldCommit, let commitValue {
+            setFill(Double(commitValue), animated: false)
+            onCommit(commitValue)
+        } else {
             setFill(value.map(Double.init), animated: false)
         }
     }
@@ -268,6 +276,7 @@ struct CapsuleSliderInteraction {
 
     private(set) var value: Double?
     private(set) var isDragging = false
+    var hasLiveWrite: Bool { didLiveWrite }
     private var isContinuous = false
     private var changeCount = 0
     private var didLiveWrite = false

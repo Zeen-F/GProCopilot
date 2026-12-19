@@ -179,10 +179,19 @@ struct ControlSlider: View {
         }
         .opacity(isEnabled || value == nil ? 1 : 0.55)
         .onDisappear {
-            // 视图在拖动中消失（如菜单栏面板收起）时确保解除全局隔离。
-            if isDragging {
-                isDragging = false
-                onEditingEnded?()
+            // 视图在拖动中消失（如页面切换/面板收起）时收口：有 live 写入或数值已变化则提交最终值，避免丢值或停旧值。
+            guard isDragging else { return }
+            let target = Int(sliderValue.rounded())
+            let shouldCommit = didLiveWrite || target != (value ?? target)
+            isDragging = false
+            onEditingEnded?()
+            if shouldCommit {
+                let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
+                if isDiscreteJump, let onDiscreteCommit {
+                    onDiscreteCommit(target)
+                } else {
+                    onCommit(target)
+                }
             }
         }
     }

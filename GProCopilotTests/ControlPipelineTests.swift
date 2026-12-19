@@ -41,19 +41,20 @@ final class ControlPipelineTests: XCTestCase {
         var settingsReadWaiters: [CheckedContinuation<Void, Never>] = []
         var settingsReadObserver: CheckedContinuation<Void, Never>?
         var pauseVolumeWrites = false
-        var volumeWriteWaiter: CheckedContinuation<Void, Error>?
+        var volumeWriteWaiters: [CheckedContinuation<Void, Error>] = []
         var volumeWriteObserver: CheckedContinuation<Void, Never>?
+        private(set) var activeVolumeWrites = 0
+        private(set) var maxActiveVolumeWrites = 0
 
         func pauseVolumeWrite() { pauseVolumeWrites = true }
         func waitForVolumeWrite() async {
-            if volumeWriteWaiter != nil { return }
+            if !volumeWriteWaiters.isEmpty { return }
             await withCheckedContinuation { volumeWriteObserver = $0 }
         }
         func completeVolumeWrite(fail: Bool) {
-            let waiter = volumeWriteWaiter
-            volumeWriteWaiter = nil
-            if fail { waiter?.resume(throwing: MonitorSessionError.notConnected) }
-            else { waiter?.resume() }
+            let waiter = volumeWriteWaiters.removeFirst()
+            if fail { waiter.resume(throwing: MonitorSessionError.notConnected) }
+            else { waiter.resume() }
         }
 
         func setPauseLightWrites(_ value: Bool) { pauseLightWrites = value }
@@ -124,9 +125,12 @@ final class ControlPipelineTests: XCTestCase {
         }
 
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState {
+            activeVolumeWrites += 1
+            maxActiveVolumeWrites = max(maxActiveVolumeWrites, activeVolumeWrites)
+            defer { activeVolumeWrites -= 1 }
             if pauseVolumeWrites {
                 try await withCheckedThrowingContinuation { continuation in
-                    volumeWriteWaiter = continuation
+                    volumeWriteWaiters.append(continuation)
                     volumeWriteObserver?.resume()
                     volumeWriteObserver = nil
                 }
@@ -348,6 +352,240 @@ final class ControlPipelineTests: XCTestCase {
         try await waitForVolumeCalls(session, count: 1)
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.last?.1, false)
+    }
+
+    func testLiveVolumeWritesKeepOneInFlightAndLatestPending() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        await session.pauseVolumeWrite()
+        let first = Task { try await pipeline.setVolume(50) }
+        await session.waitForVolumeWrite()
+
+        let second = Task { try await pipeline.setVolume(60) }
+        let third = Task { try await pipeline.setVolume(70) }
+        let deadline = Date().addingTimeInterval(2)
+        while await pipeline.snapshot.volume != 70 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let optimistic = await pipeline.snapshot.volume
+        XCTAssertEqual(optimistic, 70)
+
+        await session.completeVolumeWrite(fail: false)
+        await session.waitForVolumeWrite()
+        let mid = await session.volumeSetCalls
+        XCTAssertEqual(mid.map(\.0), [50], "同一时刻只允许一个在途请求，60 应被 70 覆盖")
+        await session.completeVolumeWrite(fail: false)
+        try await first.value
+        try await second.value
+        try await third.value
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.map(\.0), [50, 70], "待发槽位只保留最新值，不积压中间值")
+    }
+
+    func testLiveVolumeDragTrailingCommitSendsFinalValue() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        await session.pauseVolumeWrite()
+        let first = Task { try await pipeline.setVolume(50) }
+        await session.waitForVolumeWrite()
+        let live = Task { try await pipeline.setVolume(60) }
+        let release = Task { try await pipeline.setVolume(75, debounceMs: 40) }
+        let deadline = Date().addingTimeInterval(2)
+        while await pipeline.snapshot.volume != 75 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        await session.completeVolumeWrite(fail: false)
+        await session.waitForVolumeWrite()
+        await session.completeVolumeWrite(fail: false)
+        try await first.value
+        try await live.value
+        try await release.value
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.map(\.0), [50, 75], "松手最终值必须作为 latest 发出")
+    }
+
+    func testLiveVolumeDragFromMutedStartUnmutesOnceThenUpdatesValue() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(MonitorDeviceState(volume: 40, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initialMuted = await pipeline.snapshot.muted
+        XCTAssertEqual(initialMuted, true)
+
+        await session.pauseVolumeWrite()
+        let first = Task { try await pipeline.setVolume(50) }
+        await session.waitForVolumeWrite()
+        let second = Task { try await pipeline.setVolume(60) }
+        let third = Task { try await pipeline.setVolume(70) }
+        let deadline = Date().addingTimeInterval(2)
+        while await pipeline.snapshot.volume != 70 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        await session.completeVolumeWrite(fail: false)
+        await session.waitForVolumeWrite()
+        await session.completeVolumeWrite(fail: false)
+        try await first.value
+        try await second.value
+        try await third.value
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.map(\.0), [50, 70])
+        XCTAssertEqual(calls.first?.1, true, "静音态开始拖动的首次写入必须解除静音")
+        XCTAssertEqual(calls.last?.1, false, "解除静音后的连续拖动只更新音量值")
+    }
+
+    func testMuteDuringInFlightVolumeWriteSerializesNextDragAndKeepsUnmute() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(MonitorDeviceState(volume: 40, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initialMuted = await pipeline.snapshot.muted
+        XCTAssertEqual(initialMuted, true)
+
+        await session.pauseVolumeWrite()
+        let first = Task { try await pipeline.setVolume(50) }
+        await session.waitForVolumeWrite()
+
+        try await pipeline.setMuted(true)
+        let second = Task { try await pipeline.setVolume(60) }
+        let third = Task { try await pipeline.setVolume(70) }
+        var deadline = Date().addingTimeInterval(2)
+        while await pipeline.snapshot.volume != 70 && Date() < deadline {
+            await Task.yield()
+        }
+        let optimistic70 = await pipeline.snapshot.volume
+        XCTAssertEqual(optimistic70, 70)
+        for _ in 0..<20 { await Task.yield() }
+        let peakBeforeRelease = await session.maxActiveVolumeWrites
+        XCTAssertEqual(peakBeforeRelease, 1,
+                       "旧音量写入未返回前不得启动新的并发 volume.set")
+
+        // 旧写入返回后，等待槽位的新代次请求仍然保留 unmute 意图，并只发送 latest 值 70。
+        await session.completeVolumeWrite(fail: false)
+        await session.waitForVolumeWrite()
+        await session.completeVolumeWrite(fail: false)
+        try await first.value
+        try await second.value
+        try await third.value
+
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.map(\.0), [50, 70])
+        XCTAssertEqual(calls.first?.1, true, "首次写入应解除静音")
+        XCTAssertEqual(calls.last?.1, true, "旧任务不得改写新代次的 unmute 意图")
+        let peakAfterRelease = await session.maxActiveVolumeWrites
+        XCTAssertEqual(peakAfterRelease, 1)
+    }
+
+    func testCancelAllCoalescedDuringInFlightVolumeWriteDoesNotClobberNextDrag() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        await session.pauseVolumeWrite()
+        let first = Task { try await pipeline.setVolume(50) }
+        await session.waitForVolumeWrite()
+
+        try await pipeline.performExclusiveTransaction { _ in }
+        let next = Task { try await pipeline.setVolume(80) }
+        var deadline = Date().addingTimeInterval(2)
+        while await pipeline.snapshot.volume != 80 && Date() < deadline {
+            await Task.yield()
+        }
+        let optimistic80 = await pipeline.snapshot.volume
+        XCTAssertEqual(optimistic80, 80)
+        for _ in 0..<20 { await Task.yield() }
+        let peakBeforeRelease = await session.maxActiveVolumeWrites
+        XCTAssertEqual(peakBeforeRelease, 1,
+                       "cancelAllCoalesced 后新拖动也必须等待旧在途写入结束")
+
+        await session.completeVolumeWrite(fail: false)
+        await session.waitForVolumeWrite()
+        await session.completeVolumeWrite(fail: false)
+        try await first.value
+        try await next.value
+
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.map(\.0), [50, 80])
+        let peakAfterRelease = await session.maxActiveVolumeWrites
+        XCTAssertEqual(peakAfterRelease, 1)
+    }
+
+    func testVolumeWriteFailureRollsBackAndNextWriteStillSends() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initial = await pipeline.snapshot.volume
+        XCTAssertEqual(initial, 40)
+
+        await session.setFailNextWrite(true)
+        try await pipeline.setVolume(80)
+        let rolledBack = await pipeline.snapshot.volume
+        XCTAssertEqual(rolledBack, 40, "音量写入失败应回滚到上次确认值")
+
+        try await pipeline.setVolume(65)
+        let calls = await session.volumeSetCalls
+        XCTAssertEqual(calls.last?.0, 65, "失败后的下一次写入仍应正常发出")
+        let final = await pipeline.snapshot.volume
+        XCTAssertEqual(final, 65)
+    }
+
+    func testRecentVolumeWriteIgnoresLateDeviceEcho() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, volumeEchoCooldown: 0.35)
+        await pipeline.start()
+
+        try await pipeline.setVolume(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: 20, muted: nil, backlight: nil))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.volume
+        XCTAssertEqual(value, 80, "写后冷却期内不应被迟到的设备广播顶回")
+    }
+
+    func testAgentSourcedVolumeEchoIsIgnored() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, volumeEchoCooldown: 0)
+        await pipeline.start()
+
+        await session.emitDeviceState(MonitorDeviceState(volume: 20, muted: nil, backlight: nil),
+                                      source: "agent")
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.volume
+        XCTAssertNil(value, "Agent 自身回声不应写入音量状态")
+    }
+
+    func testVolumeEchoAppliesAfterCooldown() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session, volumeEchoCooldown: 0)
+        await pipeline.start()
+
+        try await pipeline.setVolume(80, debounceMs: 0)
+        await session.emitDeviceState(MonitorDeviceState(volume: 20, muted: nil, backlight: nil))
+        try await Task.sleep(for: .milliseconds(60))
+
+        let value = await pipeline.snapshot.volume
+        XCTAssertEqual(value, 20, "冷却结束后应接受设备侧音量变化")
     }
 
     func testBacklightWriteFailurePropagatesAndRollsBack() async throws {

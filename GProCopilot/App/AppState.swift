@@ -33,6 +33,8 @@ final class AppState: ObservableObject {
     @Published private(set) var snapshot: MonitorSnapshot = .empty
     /// 首个管线快照是否已应用；UI 测试据此等待订阅就绪，避免与乐观写入竞态。
     private(set) var hasReceivedInitialSnapshot = false
+    /// 用于判断松手后的异步快照同步是否已被新的乐观/回读更新取代。
+    private var snapshotRevision: UInt64 = 0
     @Published private(set) var loadingPages: Set<String> = []
     @Published private(set) var activeNativePage: NativePage = .overview
     @Published var menuBarPanelVisible = false
@@ -83,6 +85,8 @@ final class AppState: ObservableObject {
     private var isConnectionInitializing = false
     /// 外接背光拖动期间暂停把管线快照广播到整个视图树；滑块由本地 @State 驱动。
     private var isMonitorBacklightDragging = false
+    /// 音量拖动期间同样暂停全局快照广播，避免迟到回写覆盖滑块本地跟手值。
+    private var isMonitorVolumeDragging = false
     /// 管线 VRR 事务过渡期：期间的画面模式瞬态不得触发控光绑定。
     private var isVRRTransitionActive = false
     private var lastLoadedAt: [String: Date] = [:]
@@ -188,6 +192,12 @@ final class AppState: ObservableObject {
     private func wireCoordinators() {
         connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        connection.$sessionState.sink { [weak self] state in
+            guard let self, !state.isConnected else { return }
+            // 会话断开/失效时兜底释放拖动隔离，避免快照广播被永久屏蔽。
+            self.isMonitorVolumeDragging = false
+        }
+        .store(in: &cancellables)
         presets.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         brightness.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -486,8 +496,9 @@ final class AppState: ObservableObject {
                 for await snap in snapStream {
                     guard let self else { break }
                     // 拖动期间只更新本地滑块，避免每帧触发全树重绘。
-                    if !self.isMonitorBacklightDragging {
+                    if !self.isMonitorBacklightDragging && !self.isMonitorVolumeDragging {
                         self.snapshot = snap
+                        self.snapshotRevision &+= 1
                     }
                     self.hasReceivedInitialSnapshot = true
                     self.input.observeConfirmedLightMode(await self.pipeline.confirmedLightMode)
@@ -741,22 +752,48 @@ final class AppState: ObservableObject {
         mutate(&next)
         if next != snapshot {
             snapshot = next
+            snapshotRevision &+= 1
         }
     }
 
-    func setMonitorVolume(_ value: Int) {
+    func setMonitorVolume(_ value: Int, live: Bool = false) {
         let clamped = min(max(value, 0), 100)
-        applyOptimisticSnapshot {
-            $0.volume = clamped
-            $0.muted = false
+        if !live {
+            applyOptimisticSnapshot {
+                $0.volume = clamped
+                $0.muted = false
+            }
         }
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.pipeline.setVolume(clamped, debounceMs: 40)
+                try await self.pipeline.setVolume(clamped,
+                                                  debounceMs: live ? 0 : 40,
+                                                  notifySnapshot: !live)
             } catch {
-                self.snapshot = await self.pipeline.snapshot
+                if !live || !self.isMonitorVolumeDragging {
+                    self.snapshot = await self.pipeline.snapshot
+                }
             }
+        }
+    }
+
+    /// 外接音量拖动生命周期：期间暂停全局快照广播，仅由滑块本地状态驱动。
+    func beginMonitorVolumeDrag() {
+        isMonitorVolumeDragging = true
+    }
+
+    func endMonitorVolumeDrag() {
+        isMonitorVolumeDragging = false
+        let revision = snapshotRevision
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let latest = await self.pipeline.snapshot
+            guard !self.isMonitorVolumeDragging, self.snapshotRevision == revision else { return }
+            if latest != self.snapshot {
+                self.snapshot = latest
+            }
+            self.snapshotRevision &+= 1
         }
     }
 

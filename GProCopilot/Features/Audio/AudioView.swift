@@ -61,7 +61,13 @@ struct AudioView: View {
                     value: state.monitorVolume,
                     unit: "",
                     isEnabled: state.monitorControlAllowed,
-                    unknownText: deviceUnknownText
+                    unknownText: deviceUnknownText,
+                    onLiveChange: { value in
+                        state.setMonitorVolume(value, live: true)
+                    },
+                    liveThrottleInterval: 0.06,
+                    onEditingBegan: { state.beginMonitorVolumeDrag() },
+                    onEditingEnded: { state.endMonitorVolumeDrag() }
                 ) { value in
                     state.setMonitorVolume(value)
                 }

@@ -199,6 +199,27 @@ actor ControlPipeline {
     /// 最近一次背光写入完成时间；用于丢弃松手后迟到的设备广播回声。
     private var lastBacklightWriteAt: Date?
     private let backlightEchoCooldown: TimeInterval
+    /// 最近一次音量写入完成时间；用于丢弃拖动/松手瞬间迟到的设备广播回声。
+    private var lastVolumeWriteAt: Date?
+    private let volumeEchoCooldown: TimeInterval
+    /// 音量连续写入的 latest-wins 槽位：同一时刻最多一个在途请求，新值覆盖待发值。
+    private var pendingVolumeRequest: VolumeWriteRequest?
+    private var nextVolumeRequestID: UInt64 = 0
+    /// 音量排空循环代次：旧任务只能清理自己代次的槽位，不能影响新代次的待发请求。
+    private var volumeDrainGeneration: UInt64 = 0
+    /// `session.setVolume` 的串行闸门：旧的被取消任务仍可能在途，新任务必须等待其返回。
+    private var volumeCommitInFlight = false
+    private var volumeCommitWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private struct VolumeWriteRequest {
+        let id: UInt64
+        let generation: UInt64
+        let value: Int
+        var unmute: Bool
+        let version: UInt64
+        let previous: [MonitorField: MonitorValue?]
+        let debounceMs: UInt64
+    }
 
     // 硬件写入确认窗口（实测链路重协商约 2–6 秒）。
     private var vrrReadbackTimeoutNanoseconds: UInt64 = 8_000_000_000
@@ -238,9 +259,11 @@ actor ControlPipeline {
     private var confirmedStateSubscribers: [UUID: AsyncStream<SavedDeviceControlState>.Continuation] = [:]
 
     init(session: MonitorSessionProtocol,
-         backlightEchoCooldown: TimeInterval = 0.35) {
+         backlightEchoCooldown: TimeInterval = 0.35,
+         volumeEchoCooldown: TimeInterval = 0.35) {
         self.session = session
         self.backlightEchoCooldown = backlightEchoCooldown
+        self.volumeEchoCooldown = volumeEchoCooldown
     }
 
     deinit {
@@ -394,6 +417,7 @@ actor ControlPipeline {
                 cancelAllCoalesced()
                 confirmedLightValues.removeAll()
                 lastBacklightWriteAt = nil
+                lastVolumeWriteAt = nil
                 let previousConfirmed = _confirmedControlState
                 _confirmedControlState = SavedDeviceControlState()
                 emitConfirmedStateIfChanged(previousConfirmed)
@@ -415,8 +439,15 @@ actor ControlPipeline {
                 guard let lastBacklightWriteAt else { return false }
                 return Date().timeIntervalSince(lastBacklightWriteAt) < backlightEchoCooldown
             }()
+            let volumeEchoSuppressed: Bool = {
+                if source == "agent" { return true }
+                guard let lastVolumeWriteAt else { return false }
+                return Date().timeIntervalSince(lastVolumeWriteAt) < volumeEchoCooldown
+            }()
             var updates: [MonitorField: MonitorValue] = [:]
-            if let v = deviceState.volume { updates[.volume] = .int(v) }
+            if !volumeEchoSuppressed, let v = deviceState.volume {
+                updates[.volume] = .int(v)
+            }
             if let m = deviceState.muted { updates[.muted] = .bool(m) }
             if !backlightEchoSuppressed,
                let b = deviceState.backlight, (1...100).contains(b) {
@@ -557,10 +588,12 @@ actor ControlPipeline {
     }
 
     private func cancelAllCoalesced() {
+        volumeDrainGeneration &+= 1
         for task in coalescedTasks.values { task.cancel() }
         coalescedTasks.removeAll()
         coalescedBaselines.removeAll()
         pendingWriteVersions.removeAll()
+        pendingVolumeRequest = nil
     }
 
     // MARK: - 刷新读取
@@ -702,7 +735,8 @@ actor ControlPipeline {
 
     // MARK: - 音量 / 静音（支持 Coalescing）
 
-    func setVolume(_ value: Int, debounceMs: UInt64 = 0) async throws {
+    func setVolume(_ value: Int, debounceMs: UInt64 = 0,
+                   notifySnapshot: Bool = true) async throws {
         try await validateWriteGate()
         let clamped = min(max(value, 0), 100)
         // 合并窗口内后续写入看不到首次的静音状态：乐观更新已把 muted 置为 false，
@@ -713,28 +747,116 @@ actor ControlPipeline {
             wasMuted = baselineMuted.boolValue == true
         }
         let (ver, prev) = beginCoalesced(key: .volume, fields: [.volume, .muted])
-        applyOptimistic([.volume: .int(clamped), .muted: .bool(false)])
+        applyOptimistic([.volume: .int(clamped), .muted: .bool(false)],
+                        notify: notifySnapshot)
 
-        coalescedTasks[.volume]?.cancel()
-        let task = Task { [weak self] in
-            if debounceMs > 0 {
-                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+        let task: Task<Void, Never>
+        let generation: UInt64
+        if let existing = coalescedTasks[.volume] {
+            generation = volumeDrainGeneration
+            task = existing
+        } else {
+            volumeDrainGeneration &+= 1
+            generation = volumeDrainGeneration
+            let drain = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.drainVolumeRequests(generation: generation)
             }
-            guard !Task.isCancelled, let self else { return }
-            await self.commitVolume(clamped, unmute: wasMuted, version: ver, previous: prev)
+            coalescedTasks[.volume] = drain
+            task = drain
         }
-        coalescedTasks[.volume] = task
+        nextVolumeRequestID &+= 1
+        pendingVolumeRequest = VolumeWriteRequest(
+            id: nextVolumeRequestID,
+            generation: generation,
+            value: clamped,
+            unmute: wasMuted,
+            version: ver,
+            previous: prev,
+            debounceMs: debounceMs)
         if debounceMs == 0 {
             await task.value
         }
     }
 
+    /// latest-wins 排空循环：同一时刻只保留一个在途 `volume.set`，
+    /// 期间到达的新值覆盖待发槽位；松手提交（debounce 40ms）作为最新槽位必定最后发出。
+    private func drainVolumeRequests(generation: UInt64) async {
+        while !Task.isCancelled {
+            guard let request = pendingVolumeRequest, request.generation == generation else { break }
+            if request.debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: request.debounceMs * 1_000_000)
+                if Task.isCancelled { break }
+                // 等待期间有新值覆盖槽位时，按最新请求重新计算防抖窗口。
+                guard let latest = pendingVolumeRequest,
+                      latest.id == request.id,
+                      latest.generation == generation else { continue }
+            }
+            // 等待在途写入完成后才从槽位取最新值，保证等待期间的更新可以 latest-wins 覆盖。
+            await acquireVolumeCommitSlot()
+            if Task.isCancelled {
+                releaseVolumeCommitSlot()
+                break
+            }
+            guard let current = pendingVolumeRequest,
+                  current.generation == generation else {
+                releaseVolumeCommitSlot()
+                break
+            }
+            pendingVolumeRequest = nil
+            await commitVolume(current.value, unmute: current.unmute,
+                               version: current.version, previous: current.previous,
+                               generation: generation)
+            releaseVolumeCommitSlot()
+        }
+        if Task.isCancelled, pendingVolumeRequest?.generation == generation {
+            pendingVolumeRequest = nil
+        }
+        // 只有当前代次的排空任务才能移除表项，旧任务不得清掉新代次任务。
+        if volumeDrainGeneration == generation {
+            coalescedTasks.removeValue(forKey: .volume)
+        }
+    }
+
+    private func acquireVolumeCommitSlot() async {
+        if !volumeCommitInFlight {
+            volumeCommitInFlight = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            volumeCommitWaiters.append(continuation)
+        }
+    }
+
+    private func releaseVolumeCommitSlot() {
+        if volumeCommitWaiters.isEmpty {
+            volumeCommitInFlight = false
+        } else {
+            let next = volumeCommitWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
     private func commitVolume(_ value: Int, unmute: Bool,
-                              version: UInt64, previous: [MonitorField: MonitorValue?]) async {
+                              version: UInt64, previous: [MonitorField: MonitorValue?],
+                              generation: UInt64) async {
         defer { finishCoalesced(key: .volume, fields: [.volume, .muted], version: version) }
         do {
             try await validateWriteGate()
             let confirmed = try await session.setVolume(value, unmute: unmute)
+            lastVolumeWriteAt = Date()
+            // 首次写入已取消静音后，同批待发与后续连续拖动只需更新音量值。
+            // 仅同代次请求可以继承 unmute 结果；setMuted/断连后的新代次不得被旧写入改写。
+            if unmute, pendingVolumeRequest?.generation == generation {
+                if var pending = pendingVolumeRequest {
+                    pending.unmute = false
+                    pendingVolumeRequest = pending
+                }
+                if var baseline = coalescedBaselines[.volume] {
+                    baseline[.muted] = .bool(false)
+                    coalescedBaselines[.volume] = baseline
+                }
+            }
             var updates: [MonitorField: MonitorValue] = [.volume: .int(confirmed.volume ?? value)]
             if let m = confirmed.muted { updates[.muted] = .bool(m) }
             applyReadback(updates,
@@ -748,11 +870,13 @@ actor ControlPipeline {
 
     func setMuted(_ muted: Bool) async throws {
         try await validateWriteGate()
+        volumeDrainGeneration &+= 1
         coalescedTasks[.volume]?.cancel()
         coalescedTasks.removeValue(forKey: .volume)
         coalescedBaselines.removeValue(forKey: .volume)
         pendingWriteVersions.removeValue(forKey: .volume)
         pendingWriteVersions.removeValue(forKey: .muted)
+        pendingVolumeRequest = nil
         let (ver, prev) = bumpVersion(for: [.muted])
         applyOptimistic([.muted: .bool(muted)])
         do {

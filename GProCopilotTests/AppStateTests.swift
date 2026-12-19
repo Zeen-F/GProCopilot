@@ -699,6 +699,74 @@ final class AppStateTests: XCTestCase {
                        "松手提交时应立即更新全局快照")
     }
 
+    // MARK: - 音量拖动期间的状态隔离
+
+    func testLiveVolumeDragDoesNotUpdateSnapshotAndIgnoresDeviceBroadcast() async {
+        let suite = "AppStateTests.LiveVolumeDrag.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshMonitorVolume()
+        await eventually { state.snapshot.volume == 40 }
+
+        state.beginMonitorVolumeDrag()
+        await session.emitDeviceState(MonitorDeviceState(volume: 20, muted: false, backlight: nil))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(state.snapshot.volume, 40,
+                       "拖动期间外部设备广播不应覆盖全局快照")
+
+        state.setMonitorVolume(55, live: true)
+        await eventually { await session.writes.contains("volume=55") }
+        XCTAssertEqual(state.snapshot.volume, 40,
+                       "live 拖动直写期间不应广播全局快照")
+
+        state.endMonitorVolumeDrag()
+        state.setMonitorVolume(55)
+        XCTAssertEqual(state.snapshot.volume, 55,
+                       "松手提交时应立即更新全局快照")
+        await eventually { state.snapshot.volume == 55 }
+    }
+
+    func testVolumeDragDisconnectResetsIsolationAndSnapshotResumesAfterReconnect() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshMonitorVolume()
+        await eventually { state.snapshot.volume == 40 }
+
+        state.beginMonitorVolumeDrag()
+        await session.setConnected(false)
+        await eventually { !state.isConnected }
+
+        await session.setConnected(true)
+        await eventually { state.isConnected }
+        await session.emitDeviceState(MonitorDeviceState(volume: 33, muted: false, backlight: nil))
+        await eventually { state.snapshot.volume == 33 }
+    }
+
+    func testEndVolumeDragSyncsLatestPipelineSnapshot() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshMonitorVolume()
+        await eventually { state.snapshot.volume == 40 }
+
+        state.beginMonitorVolumeDrag()
+        state.setMonitorVolume(55, live: true)
+        await eventually { await session.writes.contains("volume=55") }
+        XCTAssertEqual(state.snapshot.volume, 40,
+                       "live 拖动期间全局快照应保持旧值")
+
+        state.endMonitorVolumeDrag()
+        await eventually { state.snapshot.volume == 55 }
+    }
+
     // MARK: - 游戏子场景与事务级写入
 
     func testGamePresetSelectionOnlyHighlightsInGameAndSwitchesDirectly() async {
