@@ -46,6 +46,8 @@ final class ConnectionCoordinator: ObservableObject {
     @Published private(set) var activeSaleModelName: String?
     @Published private(set) var isMonitorAttachedToMac = false
     @Published private(set) var agentUninstallState: AgentUninstallState = .idle
+    /// 卸载成功但清理不完整（例如未能恢复关闭显示器网络调试）时的轻量提示。
+    @Published private(set) var agentUninstallWarning: String?
     @Published private(set) var agentUpgradeState: AgentUpgradeState = .idle
 
     let session: MonitorSessionProtocol
@@ -619,39 +621,52 @@ final class ConnectionCoordinator: ObservableObject {
 
     // MARK: - 忘记已保存显示器
 
-    func forgetSavedMonitor() async {
+    @discardableResult
+    func forgetSavedMonitor(preservingUninstallState: Bool = false) async -> Bool {
         workflowGeneration &+= 1
         cancelAutomaticReconnect()
         resetSaleNameRefresh()
-        agentUninstallState = .idle
-        let previous = savedMonitor
-        let pendingCleanupHost: String?
-        if let deviceId = previous?.deviceId, !deviceId.isEmpty {
-            pendingCleanupHost = pendingAdbRestoreStore.take(deviceId: deviceId)
-        } else {
-            pendingCleanupHost = nil
+        if !preservingUninstallState {
+            agentUninstallState = .idle
+            agentUninstallWarning = nil
         }
+        let previous = savedMonitor
+        let pendingDeviceId: String? = previous?.deviceId.flatMap { $0.isEmpty ? nil : $0 }
+        let pendingCleanupHost = pendingDeviceId.flatMap { pendingAdbRestoreStore.host(for: $0) }
         await session.disconnect()
         sessionState = .disconnected
-        if let deviceId = previous?.deviceId, !deviceId.isEmpty {
-            try? credentialsStore.delete(deviceId: deviceId)
+        if let pendingDeviceId {
+            try? credentialsStore.delete(deviceId: pendingDeviceId)
         }
         savedMonitor = nil
         candidates = []
-        isSetupInProgress = false
-        setupMessage = nil
-        setupError = nil
+        if !preservingUninstallState {
+            isSetupInProgress = false
+            setupMessage = nil
+            setupError = nil
+        }
         agentUpgradeState = .idle
         failedUpgradeKeys.removeAll()
         MonitorConnectionPreferences.clear(from: defaults)
         rebuildActiveMonitorProfileCache()
-        if let pendingCleanupHost {
+        var pendingRestoreSucceeded = true
+        if let pendingCleanupHost, let pendingDeviceId {
             let handler = restoreAdbDisabledHandler
-            await Task.detached(priority: .utility) {
-                _ = handler(pendingCleanupHost)
+            let restored = await Task.detached(priority: .utility) {
+                handler(pendingCleanupHost)
             }.value
+            pendingRestoreSucceeded = restored
+            if restored {
+                pendingAdbRestoreStore.clear(deviceId: pendingDeviceId, host: pendingCleanupHost)
+            } else {
+                // 设备已被忘记后没有任何后续重连/启动流程会消费这条孤立记录；
+                // 告警已无法自动关闭后清除，避免永久残留的死 pending。
+                pendingAdbRestoreStore.clear(deviceId: pendingDeviceId, host: pendingCleanupHost)
+                onLog?(.warn, "未能自动关闭显示器网络调试，请在显示器设置中手动关闭")
+            }
         }
         onLog?(.info, "已忘记已保存的显示器与配对凭据")
+        return pendingRestoreSucceeded
     }
 
     // MARK: - 卸载显示器端 Agent
@@ -670,33 +685,148 @@ final class ConnectionCoordinator: ObservableObject {
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在卸载显示器端 Agent..."
+        agentUninstallWarning = nil
         agentUninstallState = .running
 
+        let deviceId = saved.deviceId ?? ""
         let package = saved.packageName.isEmpty ? AgentIdentity.package : saved.packageName
+        var didTemporarilyEnableAdb = false
+
+        // 在线时可先通过现有 Agent 会话确认并临时开启网络 ADB；
+        // 离线时跳过 RPC，保留纯 ADB 人工救砖路径。
+        if isConnected, !deviceId.isEmpty {
+            let raw = (try? await session.getSetting("adb_enabled", namespace: "global")) ?? ""
+            guard workflowGeneration == gen else {
+                logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
+                                      host: saved.host)
+                return
+            }
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines) == "0" {
+                // 先持久化补偿意图，再临时开启，避免中途异常退出丢失关闭义务。
+                pendingAdbRestoreStore.mark(deviceId: deviceId, host: saved.host)
+                didTemporarilyEnableAdb = true
+                setupMessage = "正在临时开启显示器网络调试..."
+                var adbEnableConfirmed = false
+                do {
+                    try await session.setSetting("adb_enabled", value: "1", namespace: "global")
+                    adbEnableConfirmed = true
+                    onLog?(.info, "卸载前临时开启显示器网络调试（global/adb_enabled=1）")
+                } catch {
+                    onLog?(.warn, "卸载前临时开启显示器网络调试失败：\(error.localizedDescription)")
+                }
+                guard workflowGeneration == gen else {
+                    logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
+                                          host: saved.host)
+                    return
+                }
+                if adbEnableConfirmed {
+                    let connect = upgradeConnectHandler
+                    let host = saved.host
+                    let retry = await Task.detached(priority: .userInitiated) {
+                        connect(host)
+                    }.value
+                    guard workflowGeneration == gen else {
+                        logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
+                                              host: saved.host)
+                        return
+                    }
+                    if !retry.connected {
+                        onLog?(.warn,
+                               "临时开启 ADB 后连接重试未确认（尝试 \(retry.attempts) 次，最后状态：\(retry.lastState)），继续卸载流程")
+                    }
+                }
+            }
+        }
+
+        guard workflowGeneration == gen else {
+            logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
+                                  host: saved.host)
+            return
+        }
+        setupMessage = "正在卸载显示器端 Agent..."
         let handler = uninstallHandler
         let result = await Task.detached(priority: .userInitiated) {
             handler(saved.host, package)
         }.value
 
         guard workflowGeneration == gen else {
-            // 已被其他工作流接管：由接管方负责清理进行中状态。
-            if agentUninstallState == .running { agentUninstallState = .idle }
+            // 已被其他工作流接管：不得清理接管方的进行中状态；临时开启的 ADB 保留 pending 补偿。
+            logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
+                                  host: saved.host)
             return
         }
-        isSetupInProgress = false
-        setupMessage = nil
 
         switch result {
         case .success:
-            await forgetSavedMonitor()
+            // 保持 running / isSetupInProgress 直到 ADB 恢复结束，避免恢复期间状态闪烁或并发重入。
+            let restoreSucceeded = await forgetSavedMonitor(preservingUninstallState: true)
+            isSetupInProgress = false
+            setupMessage = nil
             agentUninstallState = .succeeded
-            onLog?(.info, "已卸载显示器端 Agent 并清理本机配对凭据")
+            if restoreSucceeded {
+                onLog?(.info, "已卸载显示器端 Agent 并清理本机配对凭据")
+            } else {
+                let warning = "Agent 已卸载，但未能自动关闭显示器网络调试，请在显示器设置中手动关闭"
+                agentUninstallWarning = warning
+                onLog?(.warn, warning)
+            }
         case .failure(let error):
+            isSetupInProgress = false
+            setupMessage = nil
+            if didTemporarilyEnableAdb {
+                let restored = await rollbackUninstallAdbDisabled(
+                    deviceId: deviceId,
+                    host: saved.host,
+                    port: saved.port,
+                    workflowGeneration: gen)
+                if restored {
+                    pendingAdbRestoreStore.clear(deviceId: deviceId, host: saved.host)
+                    onLog?(.info, "卸载失败，已恢复关闭显示器网络调试")
+                } else {
+                    onLog?(.warn, "卸载失败，且未能恢复关闭显示器网络调试；保留补偿记录待后续处理")
+                }
+            }
             agentUninstallState = .failed(error.localizedDescription)
             onLog?(.error, "卸载显示器端 Agent 失败：\(error.localizedDescription)")
             // 卸载前的 force-stop 可能已打断会话；尝试恢复已有连接。
             scheduleAutomaticReconnect()
         }
+    }
+
+    private func logAbandonedUninstall(didTemporarilyEnableAdb: Bool, host: String) {
+        guard didTemporarilyEnableAdb else { return }
+        onLog?(.warn,
+               "卸载流程已被其他工作流接管，已临时开启的显示器网络调试保留补偿记录（\(host)）待后续恢复")
+    }
+
+    /// 卸载失败时尽量恢复本次临时开启的 ADB；优先复用升级协调器的
+    /// 当前会话 → 重连会话 → ADB shell 降级路径。
+    private func rollbackUninstallAdbDisabled(deviceId: String,
+                                              host: String,
+                                              port: Int,
+                                              workflowGeneration: UInt64) async -> Bool {
+        if let credentials = try? credentialsStore.load(deviceId: deviceId),
+           let endpoint = try? AgentEndpoint(host: host, port: UInt16(port)) {
+            let coordinator = makeUpgradeCoordinator()
+            let restored = await coordinator.restorePendingAdbDisabled(
+                workflowGeneration: workflowGeneration,
+                deviceId: deviceId,
+                host: host,
+                endpoint: endpoint,
+                credentials: credentials)
+            if restored {
+                pendingAdbRestoreStore.clear(deviceId: deviceId, host: host)
+            }
+            return restored
+        }
+        let handler = restoreAdbDisabledHandler
+        let restored = await Task.detached(priority: .userInitiated) {
+            handler(host)
+        }.value
+        if restored {
+            pendingAdbRestoreStore.clear(deviceId: deviceId, host: host)
+        }
+        return restored
     }
 
     // MARK: - 异常断开后的自动重连
@@ -858,7 +988,8 @@ final class ConnectionCoordinator: ObservableObject {
         let host = saved.host
         let port = saved.port
         saleNameRefreshTask = Task { [weak self] in
-            let raw = (try? await session.getSetting("dk_sale_name", namespace: "system")) ?? ""
+            let values = (try? await session.getSettings(["dk_sale_name"], namespace: "system")) ?? [:]
+            let raw = values["dk_sale_name"] ?? ""
             guard let self, !Task.isCancelled else { return }
             self.saleNameRefreshTask = nil
             guard self.workflowGeneration == generation,

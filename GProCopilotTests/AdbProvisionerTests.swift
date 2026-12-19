@@ -157,6 +157,8 @@ final class AdbProvisionerTests: XCTestCase {
                       "应通过 ADB 卸载显示器端 Agent")
         XCTAssertTrue(commands.contains { $0.contains("rm -rf /sdcard/Android/data/\(AgentIdentity.package)") },
                       "应兜底清理设备端应用目录与配对文件")
+        XCTAssertTrue(commands.contains { $0.contains("disconnect 192.0.2.42:5555") },
+                      "卸载收尾应显式断开专用 adb server 中的目标连接")
     }
 
     func testUninstallAgentReportsFailureWhenAdbRejects() {
@@ -338,6 +340,108 @@ final class AdbProvisionerTests: XCTestCase {
         XCTAssertTrue(commands.contains {
             $0.contains("shell settings put global adb_enabled 0")
         })
+        XCTAssertTrue(commands.contains {
+            $0.contains("disconnect 192.0.2.20:5555")
+        }, "恢复完成后应显式 adb disconnect")
+    }
+
+    func testSetAdbEnabledViaShellToleratesAdbdDropAndReconnects() {
+        var commands: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                commands.append(joined)
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if joined.contains("settings put global adb_enabled 0") {
+                    return .init(output: "error: closed\n", exitCode: 1)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        XCTAssertTrue(provisioner.setAdbEnabledViaShell(host: "192.0.2.20", enabled: false),
+                      "关闭 adb_enabled 触发的 adbd 断连应视为预期成功")
+        XCTAssertTrue(commands.contains { $0.contains("disconnect 192.0.2.20:5555") })
+    }
+
+    func testSetAdbEnabledViaShellConnectsWhenNeededBeforeWrite() {
+        var commands: [String] = []
+        var connected = false
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                commands.append(joined)
+                if args.first == "connect" {
+                    connected = true
+                    return .init(output: "connected to 192.0.2.20:5555\n", exitCode: 0)
+                }
+                if args.contains("get-state") {
+                    return .init(output: connected ? "device\n" : "unknown\n", exitCode: 0)
+                }
+                if joined.contains("settings put global adb_enabled 0") {
+                    return .init(output: "error: closed\n", exitCode: 1)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        XCTAssertTrue(provisioner.setAdbEnabledViaShell(host: "192.0.2.20", enabled: false))
+        XCTAssertTrue(commands.contains { $0.contains("connect 192.0.2.20:5555") })
+        XCTAssertTrue(commands.contains { $0.contains("disconnect 192.0.2.20:5555") })
+    }
+
+    func testSetAdbEnabledViaShellRejectsNonShutdownFailures() {
+        struct Case {
+            let name: String
+            let initiallyConnected: Bool
+            let shellOutput: String
+            let exitCode: Int32
+        }
+        let cases = [
+            Case(name: "device not found", initiallyConnected: false,
+                 shellOutput: "error: device not found\n", exitCode: 1),
+            Case(name: "device offline", initiallyConnected: false,
+                 shellOutput: "error: device offline\n", exitCode: 1),
+            Case(name: "cannot connect", initiallyConnected: false,
+                 shellOutput: "cannot connect to 192.0.2.20:5555\n", exitCode: 1),
+            Case(name: "connection refused", initiallyConnected: false,
+                 shellOutput: "failed to connect: Connection refused\n", exitCode: 1),
+            Case(name: "closed while disconnected", initiallyConnected: false,
+                 shellOutput: "error: closed\n", exitCode: 1),
+            Case(name: "unauthorized", initiallyConnected: true,
+                 shellOutput: "error: device unauthorized\n", exitCode: 1),
+            Case(name: "permission denial", initiallyConnected: true,
+                 shellOutput: "SecurityException: Permission Denial: writing settings\n", exitCode: 1),
+            Case(name: "security exception", initiallyConnected: true,
+                 shellOutput: "java.lang.SecurityException: denied\n", exitCode: 1),
+            Case(name: "unknown command", initiallyConnected: true,
+                 shellOutput: "error: unknown command 'settings'\n", exitCode: 1),
+            Case(name: "nonzero empty output", initiallyConnected: true,
+                 shellOutput: "", exitCode: 1),
+        ]
+        for testCase in cases {
+            let provisioner = AdbProvisioner(
+                adbPath: "/nonexistent/adb",
+                serverPort: "5099",
+                commandRunner: { args, _ in
+                    let joined = args.joined(separator: " ")
+                    if joined.contains("settings put global adb_enabled 0") {
+                        return .init(output: testCase.shellOutput, exitCode: testCase.exitCode)
+                    }
+                    if args.contains("get-state") {
+                        return .init(output: testCase.initiallyConnected ? "device\n" : "offline\n",
+                                     exitCode: testCase.initiallyConnected ? 0 : 1)
+                    }
+                    if args.first == "connect" {
+                        return .init(output: "cannot connect\n", exitCode: 1)
+                    }
+                    return .init(output: "", exitCode: 0)
+                })
+            XCTAssertFalse(provisioner.setAdbEnabledViaShell(host: "192.0.2.20", enabled: false),
+                           "不应把 \(testCase.name) 误判为关闭成功")
+        }
     }
 
     func testUpgradeAgentInPlaceFailsWithoutAdbDevice() {

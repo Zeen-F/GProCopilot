@@ -340,15 +340,43 @@ final class AdbProvisioner {
     }
 
     /// 兜底通过 ADB shell 写入 `global adb_enabled`，仅在 v3 会话恢复失败时使用。
+    /// 需要时会自行建连，并在结束时显式断开，避免专用 adb server 残留连接。
     @discardableResult
     func setAdbEnabledViaShell(host: String, enabled: Bool) -> Bool {
         let target = Self.serial(forHost: host)
         guard !target.isEmpty else { return false }
         return withLock {
+            defer { _ = run(["disconnect", target], timeout: 3) }
+            var wasConnected = run(["-s", target, "get-state"], timeout: 3)
+                .output.trimmingCharacters(in: .whitespacesAndNewlines) == "device"
+            if !wasConnected {
+                _ = run(["connect", target], timeout: 10)
+                wasConnected = run(["-s", target, "get-state"], timeout: 3)
+                    .output.trimmingCharacters(in: .whitespacesAndNewlines) == "device"
+            }
             let result = run(
                 ["-s", target, "shell", "settings put global adb_enabled \(enabled ? "1" : "0")"],
                 timeout: 10)
-            return result.exitCode == 0 && !AdbTransportFailure.matches(result.output)
+            if result.exitCode == 0 && !AdbTransportFailure.matches(result.output) {
+                return true
+            }
+            guard !enabled, wasConnected else { return false }
+            // 关闭 adb_enabled 会让 adbd 立刻退出，shell 返回非零或连接中断属于预期；
+            // 只接受明确的主动断连特征，且必须排除未连接/权限/命令错误等真实失败。
+            let lower = result.output.lowercased()
+            let rejectedMarkers = [
+                "unauthorized", "permission denial", "securityexception",
+                "security exception", "unknown command", "device not found",
+                "device offline", "cannot connect", "connection refused",
+            ]
+            if rejectedMarkers.contains(where: { lower.contains($0) }) {
+                return false
+            }
+            let adbdDropMarkers = [
+                "error: closed", "broken pipe", "connection reset",
+                "transport closed", "connection closed", "adb: closed",
+            ]
+            return adbdDropMarkers.contains { lower.contains($0) }
         }
     }
 
@@ -462,6 +490,7 @@ final class AdbProvisioner {
         }
 
         return withLock {
+            defer { _ = run(["disconnect", target], timeout: 3) }
             let (connected, state) = ensureConnected(target: target)
             guard connected else {
                 return .failure(MonitorConnectionError("无法连接到显示器（ADB：\(state)）"))

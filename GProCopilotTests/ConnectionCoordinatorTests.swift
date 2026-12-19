@@ -25,9 +25,12 @@ final class ConnectionCoordinatorTests: XCTestCase {
         var connectError: Error?
         var capabilities: MonitorCapabilities = .full
         var systemSettings: [String: String] = [:]
+        var globalSettings: [String: String] = [:]
         private(set) var connectCalls: [(AgentEndpoint, AgentCredentials)] = []
         private(set) var disconnectCount = 0
         private(set) var getSettingCalls: [(String, String)] = []
+        private(set) var getSettingsCalls: [([String], String)] = []
+        private(set) var setSettingCalls: [(String, String, String)] = []
         private var continuations: [UUID: AsyncStream<MonitorSessionEvent>.Continuation] = [:]
         private var holdsFailureEvents = false
         private var pendingFailureStates: [MonitorSessionState] = []
@@ -35,6 +38,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         func setConnectError(_ error: Error?) { connectError = error }
         func setCapabilities(_ value: MonitorCapabilities) { capabilities = value }
         func setSystemSetting(_ key: String, value: String) { systemSettings[key] = value }
+        func setGlobalSetting(_ key: String, value: String) { globalSettings[key] = value }
 
         func holdFailureEvents() { holdsFailureEvents = true }
 
@@ -100,6 +104,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         func rampBacklight(to value: Int, durationMs: Int) async throws {}
         func getSettings(_ keys: [String]) async throws -> [String: String] { [:] }
         func getSettings(_ keys: [String], namespace: String) async throws -> [String: String] {
+            getSettingsCalls.append((keys, namespace))
             if namespace == "system" {
                 return systemSettings.filter { keys.contains($0.key) }
             }
@@ -107,13 +112,23 @@ final class ConnectionCoordinatorTests: XCTestCase {
         }
         func getSetting(_ key: String, namespace: String) async throws -> String {
             getSettingCalls.append((key, namespace))
-            guard capabilities.systemSettings else {
+            guard capabilities.systemSettings || namespace != "system" else {
                 throw MonitorSessionError.unsupportedCapability("setting.get ns=\(namespace)")
             }
             if namespace == "system" { return systemSettings[key] ?? "" }
-            return ""
+            return globalSettings[key] ?? ""
         }
-        func setSetting(_ key: String, value: String) async throws {}
+        func setSetting(_ key: String, value: String) async throws {
+            try await setSetting(key, value: value, namespace: "global")
+        }
+        func setSetting(_ key: String, value: String, namespace: String) async throws {
+            setSettingCalls.append((key, value, namespace))
+            if namespace == "system" {
+                systemSettings[key] = value
+            } else {
+                globalSettings[key] = value
+            }
+        }
         func jniBatchGet(_ keys: [String]) async throws -> [String: String] { [:] }
         func jniSet(_ key: String, value: Int, upd: Int) async throws {}
         func jniColorGains(red: Int, green: Int, blue: Int) async throws {}
@@ -589,6 +604,182 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
     }
 
+    func testUninstallAgentOnlineWithAdbDisabledEnablesAndRestores() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "0")
+        let events = ConnectionCallRecorder()
+        let connectCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { host, package in
+                events.append("uninstall:\(host)|\(package)")
+                return .success(())
+            },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { host in
+                connectCalls.append(host)
+                return AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            restoreAdbDisabledHandler: { host in
+                events.append("restore:\(host)")
+                return true
+            },
+            networkMonitorEnabled: false)
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        await coord.uninstallAgent()
+
+        let getCalls = await session.getSettingCalls.filter { $0.0 == "adb_enabled" }
+        XCTAssertEqual(getCalls.first?.1, "global")
+        let setCalls = await session.setSettingCalls.filter { $0.0 == "adb_enabled" }
+        XCTAssertEqual(setCalls.map { "\($0.1)@\($0.2)" }, ["1@global"])
+        XCTAssertEqual(connectCalls.values, [saved.host])
+        XCTAssertEqual(events.values, [
+            "uninstall:\(saved.host)|\(AgentIdentity.package)",
+            "restore:\(saved.host)",
+        ])
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertNil(coord.agentUninstallWarning)
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertEqual(credsStore.deletedDeviceIds, [credentials.deviceId])
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: saved.host))
+    }
+
+    func testUninstallAgentOnlineWithAdbEnabledLeavesUserAdbOn() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "1")
+        let restoreCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .success(()) },
+            edidReader: { .unavailable },
+            restoreAdbDisabledHandler: { host in
+                restoreCalls.append(host)
+                return true
+            },
+            networkMonitorEnabled: false)
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        await coord.uninstallAgent()
+
+        let setCalls = await session.setSettingCalls.filter { $0.0 == "adb_enabled" }
+        XCTAssertTrue(setCalls.isEmpty, "原本开启的 ADB 不应被改写")
+        XCTAssertTrue(restoreCalls.values.isEmpty, "原本开启的 ADB 卸载后不应关闭")
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: saved.host))
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertNil(coord.savedMonitor)
+    }
+
+    func testUninstallAgentOfflineSkipsRpcAndRunsPureAdbPath() async throws {
+        let (saved, _, defaults, credsStore, session) = try makeSavedSetup()
+        let uninstallCalls = ConnectionCallRecorder()
+        let restoreCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { host, package in
+                uninstallCalls.append("\(host)|\(package)")
+                return .success(())
+            },
+            edidReader: { .unavailable },
+            restoreAdbDisabledHandler: { host in
+                restoreCalls.append(host)
+                return true
+            },
+            networkMonitorEnabled: false)
+
+        await coord.start()
+        XCTAssertFalse(coord.isConnected)
+        await coord.uninstallAgent()
+
+        XCTAssertEqual(uninstallCalls.values, ["\(saved.host)|\(AgentIdentity.package)"])
+        let getCalls = await session.getSettingCalls
+        let setCalls = await session.setSettingCalls
+        XCTAssertTrue(getCalls.isEmpty, "会话离线时不应尝试 v3 RPC")
+        XCTAssertTrue(setCalls.isEmpty)
+        XCTAssertTrue(restoreCalls.values.isEmpty)
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertNil(coord.savedMonitor)
+    }
+
+    func testUninstallAgentSuccessWithAdbRestoreFailureStillSucceedsWithWarning() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "0")
+        let logs = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .success(()) },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            restoreAdbDisabledHandler: { _ in false },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in
+            logs.append("\(level):\(message)")
+        }
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        await coord.uninstallAgent()
+
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertEqual(credsStore.deletedDeviceIds, [credentials.deviceId])
+        let warning = try XCTUnwrap(coord.agentUninstallWarning)
+        XCTAssertTrue(warning.contains("未能自动关闭显示器网络调试"))
+        XCTAssertTrue(warning.contains("手动关闭"))
+        XCTAssertTrue(logs.values.contains { $0.contains(warning) })
+        XCTAssertFalse(PendingAdbRestoreStore(defaults: defaults)
+            .hasPending(deviceId: credentials.deviceId, host: saved.host))
+    }
+
+    func testUninstallAgentFailureRollsBackTemporarilyEnabledAdb() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "0")
+        let restoreCalls = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .failure(MonitorConnectionError("adb offline")) },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            restoreAdbDisabledHandler: { host in
+                restoreCalls.append(host)
+                return true
+            },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.seconds(60)])
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        await coord.uninstallAgent()
+
+        let setCalls = await session.setSettingCalls.filter { $0.0 == "adb_enabled" }
+        XCTAssertEqual(setCalls.map { "\($0.1)@\($0.2)" }, ["1@global", "0@global"])
+        XCTAssertTrue(restoreCalls.values.isEmpty, "在线时优先经当前 v3 会话回滚")
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: saved.host))
+        XCTAssertEqual(coord.agentUninstallState, .failed("adb offline"))
+        XCTAssertNotNil(coord.savedMonitor)
+        XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
+    }
+
     func testForgetSavedMonitorClearsPendingAdbRestoreAndTriggersShellCleanup() async throws {
         let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
         let pending = PendingAdbRestoreStore(defaults: defaults)
@@ -614,7 +805,134 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(shellCalls.values, [saved.host])
     }
 
+    func testForgetSavedMonitorRestoreFailureClearsOrphanPendingAndLogsWarning() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        let pending = PendingAdbRestoreStore(defaults: defaults)
+        pending.mark(deviceId: credentials.deviceId, host: saved.host)
+        let logs = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            restoreAdbDisabledHandler: { _ in false },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in logs.append("\(level):\(message)") }
+
+        await coord.start()
+        let restored = await coord.forgetSavedMonitor()
+
+        XCTAssertFalse(restored)
+        XCTAssertNil(coord.savedMonitor)
+        XCTAssertFalse(pending.hasPending(deviceId: credentials.deviceId, host: saved.host),
+                       "设备已忘记后孤立 pending 不会被后续流程消费，应清理避免死记录")
+        XCTAssertTrue(logs.values.contains { $0.contains("未能自动关闭显示器网络调试") })
+    }
+
+    func testUninstallSuccessKeepsRunningStateDuringAdbRestoreAndClearsOrphanPendingOnFailure() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "0")
+        let restoreStarted = ConnectionCallRecorder()
+        let gate = DispatchSemaphore(value: 0)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .success(()) },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            restoreAdbDisabledHandler: { host in
+                restoreStarted.append(host)
+                gate.wait()
+                return false
+            },
+            networkMonitorEnabled: false)
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        let task = Task { await coord.uninstallAgent() }
+        let started = await waitUntil { !restoreStarted.values.isEmpty }
+        XCTAssertTrue(started)
+        XCTAssertTrue(coord.isSetupInProgress,
+                      "ADB 恢复结束前应保持处理中，避免界面状态闪烁与并发重入")
+        XCTAssertEqual(coord.agentUninstallState, .running)
+
+        gate.signal()
+        await task.value
+        XCTAssertFalse(coord.isSetupInProgress)
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertFalse(PendingAdbRestoreStore(defaults: defaults)
+            .hasPending(deviceId: credentials.deviceId, host: saved.host))
+        XCTAssertNotNil(coord.agentUninstallWarning)
+    }
+
+    func testUninstallGenerationChangeDoesNotClearSupersedingWorkflowOrLosePending() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        await session.setGlobalSetting("adb_enabled", value: "0")
+        let uninstallStarted = ConnectionCallRecorder()
+        let setupStarted = ConnectionCallRecorder()
+        let logs = ConnectionCallRecorder()
+        let uninstallGate = DispatchSemaphore(value: 0)
+        let setupGate = DispatchSemaphore(value: 0)
+        let newCredentials = try makeCredentials(deviceByte: 0x62)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in
+                setupStarted.append(package)
+                setupGate.wait()
+                return .success(package)
+            },
+            pairingHandler: { _, _ in .success(newCredentials) },
+            uninstallHandler: { _, _ in
+                uninstallStarted.append("uninstall")
+                uninstallGate.wait()
+                return .success(())
+            },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in logs.append("\(level):\(message)") }
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        let uninstallTask = Task { await coord.uninstallAgent() }
+        let uninstallInProgress = await waitUntil { !uninstallStarted.values.isEmpty }
+        XCTAssertTrue(uninstallInProgress)
+
+        let setupTask = Task {
+            await coord.setupMonitor(MonitorCandidate(
+                host: "192.0.2.62", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        }
+        let setupInProgress = await waitUntil { !setupStarted.values.isEmpty }
+        XCTAssertTrue(setupInProgress)
+        XCTAssertTrue(coord.isSetupInProgress)
+        let setupMessageBefore = coord.setupMessage
+
+        uninstallGate.signal()
+        await uninstallTask.value
+        XCTAssertTrue(coord.isSetupInProgress,
+                      "旧卸载流程不得清除已接管工作流的进行中状态")
+        XCTAssertEqual(coord.setupMessage, setupMessageBefore)
+        XCTAssertTrue(PendingAdbRestoreStore(defaults: defaults)
+            .hasPending(deviceId: credentials.deviceId, host: saved.host),
+                      "被接管的卸载必须保留临时开启 ADB 的补偿记录")
+        XCTAssertTrue(logs.values.contains { $0.contains("已被其他工作流接管") },
+                      "被接管的卸载应记录补偿保留告警")
+
+        setupGate.signal()
+        await setupTask.value
+        XCTAssertEqual(coord.savedMonitor?.deviceId, newCredentials.deviceId)
+        XCTAssertFalse(coord.isSetupInProgress)
+    }
+
     // MARK: - 网络变化与自动重连
+
 
     private func waitUntil(_ condition: @escaping () async -> Bool,
                            timeout: TimeInterval = 2) async -> Bool {
@@ -811,8 +1129,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertNil(coord.monitorEDIDIdentifier)
         XCTAssertEqual(MonitorConnectionPreferences.load(from: defaults)?.saleModelName,
                        "G Pro 27U 2026")
-        let calls = await session.getSettingCalls
-        XCTAssertEqual(calls.first?.0, "dk_sale_name")
+        let calls = await session.getSettingsCalls
+        XCTAssertEqual(calls.first?.0, ["dk_sale_name"])
         XCTAssertEqual(calls.first?.1, "system")
     }
 

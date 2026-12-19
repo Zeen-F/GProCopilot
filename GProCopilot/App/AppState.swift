@@ -599,6 +599,7 @@ final class AppState: ObservableObject {
     }
 
     var agentUninstallState: AgentUninstallState { connection.agentUninstallState }
+    var agentUninstallWarning: String? { connection.agentUninstallWarning }
 
     func uninstallAgent() {
         Task { await connection.uninstallAgent() }

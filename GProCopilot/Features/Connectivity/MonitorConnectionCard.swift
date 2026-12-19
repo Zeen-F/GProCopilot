@@ -263,11 +263,19 @@ struct MonitorConnectionCard: View {
                     .foregroundStyle(AppColors.secondaryText)
             }
         case .succeeded:
-            StatusBanner(
-                title: "显示器端 Agent 已卸载",
-                message: "设备端 Agent 与本机配对凭据已清理，重新配置显示器即可恢复控制。",
-                level: .info
-            )
+            if let warning = state.agentUninstallWarning {
+                StatusBanner(
+                    title: "显示器端 Agent 已卸载",
+                    message: warning,
+                    level: .warning
+                )
+            } else {
+                StatusBanner(
+                    title: "显示器端 Agent 已卸载",
+                    message: "设备端 Agent 与本机配对凭据已清理，重新配置显示器即可恢复控制。",
+                    level: .info
+                )
+            }
         case .failed(let message):
             StatusBanner(title: "卸载失败", message: message, level: .warning)
         case .idle:
