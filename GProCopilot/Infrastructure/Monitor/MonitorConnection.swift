@@ -42,10 +42,14 @@ struct SavedMonitor: Codable, Equatable {
     /// 可选 EDID 机型档案，字段缺失时解码为 nil。
     /// 只有 Profile 存在且当前身份校验通过时才允许显示缓存的机型名。
     var profile: MonitorProfile?
+    /// 无线连接时从显示器 `Settings.System` 的 `dk_sale_name` 读取并清洗后的销售名称。
+    /// 旧版本数据缺少该字段时解码为 nil。
+    var saleModelName: String?
 
     init(host: String, port: Int, deviceId: String?, model: String?,
          adbSerial: String?, packageName: String,
-         profile: MonitorProfile? = nil) {
+         profile: MonitorProfile? = nil,
+         saleModelName: String? = nil) {
         self.host = host
         self.port = port
         self.deviceId = deviceId
@@ -53,13 +57,14 @@ struct SavedMonitor: Codable, Equatable {
         self.adbSerial = adbSerial
         self.packageName = packageName
         self.profile = profile
+        self.saleModelName = saleModelName
     }
 
     private enum CodingKeys: String, CodingKey {
-        case host, port, deviceId, model, adbSerial, packageName, profile
+        case host, port, deviceId, model, adbSerial, packageName, profile, saleModelName
     }
 
-    /// profile 缺失、损坏或过时时仅忽略该字段，连接记录仍可使用。
+    /// profile / saleModelName 缺失、损坏或过时时仅忽略该字段，连接记录仍可使用。
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         host = try container.decode(String.self, forKey: .host)
@@ -70,6 +75,8 @@ struct SavedMonitor: Codable, Equatable {
         packageName = try container.decode(String.self, forKey: .packageName)
         profile = (try? container.decodeIfPresent(MonitorProfile.self,
                                                   forKey: .profile)) ?? nil
+        saleModelName = (try? container.decodeIfPresent(String.self,
+                                                        forKey: .saleModelName)) ?? nil
     }
 }
 

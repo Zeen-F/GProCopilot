@@ -23,13 +23,18 @@ final class ConnectionCoordinatorTests: XCTestCase {
     private actor StubSession: MonitorSessionProtocol {
         var state: MonitorSessionState = .disconnected
         var connectError: Error?
+        var capabilities: MonitorCapabilities = .full
+        var systemSettings: [String: String] = [:]
         private(set) var connectCalls: [(AgentEndpoint, AgentCredentials)] = []
         private(set) var disconnectCount = 0
+        private(set) var getSettingCalls: [(String, String)] = []
         private var continuations: [UUID: AsyncStream<MonitorSessionEvent>.Continuation] = [:]
         private var holdsFailureEvents = false
         private var pendingFailureStates: [MonitorSessionState] = []
 
         func setConnectError(_ error: Error?) { connectError = error }
+        func setCapabilities(_ value: MonitorCapabilities) { capabilities = value }
+        func setSystemSetting(_ key: String, value: String) { systemSettings[key] = value }
 
         func holdFailureEvents() { holdsFailureEvents = true }
 
@@ -70,9 +75,9 @@ final class ConnectionCoordinatorTests: XCTestCase {
                 }
                 throw connectError
             }
-            state = .connected(endpoint, .full)
+            state = .connected(endpoint, capabilities)
             for c in continuations.values { c.yield(.stateChanged(state)) }
-            return .full
+            return capabilities
         }
 
         func disconnect() async {
@@ -94,6 +99,20 @@ final class ConnectionCoordinatorTests: XCTestCase {
         func setBacklight(_ value: Int) async throws -> Int { value }
         func rampBacklight(to value: Int, durationMs: Int) async throws {}
         func getSettings(_ keys: [String]) async throws -> [String: String] { [:] }
+        func getSettings(_ keys: [String], namespace: String) async throws -> [String: String] {
+            if namespace == "system" {
+                return systemSettings.filter { keys.contains($0.key) }
+            }
+            return try await getSettings(keys)
+        }
+        func getSetting(_ key: String, namespace: String) async throws -> String {
+            getSettingCalls.append((key, namespace))
+            guard capabilities.systemSettings else {
+                throw MonitorSessionError.unsupportedCapability("setting.get ns=\(namespace)")
+            }
+            if namespace == "system" { return systemSettings[key] ?? "" }
+            return ""
+        }
         func setSetting(_ key: String, value: String) async throws {}
         func jniBatchGet(_ keys: [String]) async throws -> [String: String] { [:] }
         func jniSet(_ key: String, value: Int, upd: Int) async throws {}
@@ -767,7 +786,205 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(reconnected, "卸载失败后应安排一次连接恢复")
     }
 
-    // MARK: - 自动设备匹配
+    // MARK: - 无线销售名称识别
+
+    func testSetupWithoutEDIDResolvesSaleNameAndPersists() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        await session.setSystemSetting("dk_sale_name", value: "REDMI 显示器 G Pro 27U 2026")
+        let credentials = try makeCredentials(deviceByte: 0x51)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.51", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        let resolved = await waitUntil { coord.savedMonitor?.saleModelName == "G Pro 27U 2026" }
+        XCTAssertTrue(resolved)
+        XCTAssertNil(coord.savedMonitor?.profile)
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+        XCTAssertNil(coord.monitorEDIDIdentifier)
+        XCTAssertEqual(MonitorConnectionPreferences.load(from: defaults)?.saleModelName,
+                       "G Pro 27U 2026")
+        let calls = await session.getSettingCalls
+        XCTAssertEqual(calls.first?.0, "dk_sale_name")
+        XCTAssertEqual(calls.first?.1, "system")
+    }
+
+    func testWiredEDIDProfileWinsOverWirelessSaleName() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        await session.setSystemSetting("dk_sale_name", value: "REDMI 显示器 G Pro 32U 2026")
+        let credentials = try makeCredentials(deviceByte: 0x52)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { self.makeXMI3009Result() })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.52", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        let readDone = await waitUntil { coord.savedMonitor?.saleModelName == "G Pro 32U 2026" }
+        XCTAssertTrue(readDone)
+        XCTAssertEqual(coord.savedMonitor?.profile?.modelID, MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+        XCTAssertEqual(coord.monitorEDIDIdentifier, "XMI3009")
+    }
+
+    func testUnlistedSaleNameRemainsAvailableForDisplay() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        await session.setSystemSetting("dk_sale_name", value: "REDMI 显示器 G Pro 99X 2027")
+        let credentials = try makeCredentials(deviceByte: 0x53)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.53", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        let resolved = await waitUntil { coord.activeSaleModelName == "G Pro 99X 2027" }
+        XCTAssertTrue(resolved)
+        XCTAssertNil(coord.savedMonitor?.profile)
+        XCTAssertEqual(coord.savedMonitor?.saleModelName, "G Pro 99X 2027")
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.unidentified)
+    }
+
+    func testSaleNameReadSkippedWithoutSystemSettingsCapability() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        var caps = MonitorCapabilities.full
+        caps.systemSettings = false
+        await session.setCapabilities(caps)
+        await session.setSystemSetting("dk_sale_name", value: "REDMI 显示器 G Pro 27U 2026")
+        let credentials = try makeCredentials(deviceByte: 0x54)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.54", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        try await Task.sleep(for: .milliseconds(50))
+        let calls = await session.getSettingCalls
+        let settingsCalls = await session.getSettingsCalls
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(settingsCalls.isEmpty)
+        XCTAssertNil(coord.savedMonitor?.saleModelName)
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.unidentified)
+    }
+
+    func testOfflineIdentifiedEDIDProfileWinsOverPersistedSaleName() throws {
+        let defaults = makeDefaults()
+        let saved = SavedMonitor(
+            host: "192.0.2.56",
+            port: 39876,
+            deviceId: String(repeating: "56", count: 16),
+            model: "MiTV-MFFU1",
+            adbSerial: nil,
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: makeXMI3009Result()),
+            saleModelName: "G Pro 32U 2026")
+        MonitorConnectionPreferences.save(saved, to: defaults)
+
+        let coord = ConnectionCoordinator(
+            session: StubSession(),
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: defaults,
+            edidReader: { .unavailable })
+
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+        XCTAssertNil(coord.activeSaleModelName)
+        XCTAssertNil(coord.monitorEDIDIdentifier,
+                       "离线未认证时不应暴露缓存的 EDID 标识")
+    }
+
+    func testUnknownEDIDProfileDoesNotSuppressSaleModelNameWhenConnected() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x57)
+        try credsStore.save(credentials)
+        let unknownResult: MonitorEDIDReadResult = .available(MonitorEDIDIdentity(
+            manufacturer: "XMI",
+            productID: 0x300A,
+            productName: "Mi Monitor",
+            edidUUID: "unknown-uuid"))
+        let saved = SavedMonitor(
+            host: "192.0.2.57",
+            port: 39876,
+            deviceId: credentials.deviceId,
+            model: "MiTV-MFFU1",
+            adbSerial: nil,
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: unknownResult),
+            saleModelName: "G Pro 32U 2026")
+        MonitorConnectionPreferences.save(saved, to: defaults)
+        await session.setSystemSetting("dk_sale_name", value: "REDMI 显示器 G Pro 32U 2026")
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { unknownResult })
+        await coord.start()
+        await coord.restoreSavedMonitor()
+
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertEqual(coord.activeSaleModelName, "G Pro 32U 2026")
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro32U2026)
+        XCTAssertNil(coord.monitorEDIDIdentifier)
+    }
+
+    func testReconfigureWithoutEDIDPreservesProfileAndSaleNameForSameDevice() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x55)
+        try credsStore.save(credentials)
+        let existing = SavedMonitor(
+            host: "192.0.2.55",
+            port: 39876,
+            deviceId: credentials.deviceId,
+            model: "MiTV-MFFU1",
+            adbSerial: nil,
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: makeXMI3009Result()),
+            saleModelName: "G Pro 27U 2026")
+        MonitorConnectionPreferences.save(existing, to: defaults)
+
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        await coord.setupMonitor(MonitorCandidate(
+            host: "192.0.2.155", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+
+        XCTAssertEqual(coord.savedMonitor?.host, "192.0.2.155")
+        XCTAssertEqual(coord.savedMonitor?.profile?.modelID, MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(coord.savedMonitor?.saleModelName, "G Pro 27U 2026")
+        XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+    }
 
     func testAutoMatchKeywordsAndInclusionRules() {
         XCTAssertEqual(

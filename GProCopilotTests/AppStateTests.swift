@@ -699,6 +699,52 @@ final class AppStateTests: XCTestCase {
                        "松手提交时应立即更新全局快照")
     }
 
+    func testOfflineDisplayNameUsesPersistedSaleModelName() async {
+        let suite = "AppStateTests.OfflineSaleName.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "192.0.2.60",
+            port: 39876,
+            deviceId: String(repeating: "ab", count: 16),
+            model: "MiTV-MFFU1",
+            adbSerial: nil,
+            packageName: AgentIdentity.package,
+            profile: nil,
+            saleModelName: "G Pro 32U 2026"), to: defaults)
+
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             isMonitorAttached: { false })
+        await eventually { state.hasReceivedInitialSnapshot }
+        XCTAssertEqual(state.displayName, "G Pro 32U 2026")
+    }
+
+    func testOfflineDisplayNamePrefersIdentifiedEDIDProfileOverSaleName() async {
+        let suite = "AppStateTests.OfflineEDIDPriority.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "192.0.2.61",
+            port: 39876,
+            deviceId: String(repeating: "ac", count: 16),
+            model: "MiTV-MFFU1",
+            adbSerial: nil,
+            packageName: AgentIdentity.package,
+            profile: MonitorProfile.make(from: .available(MonitorEDIDIdentity(
+                manufacturer: "XMI",
+                productID: 0x3009,
+                productName: "Mi Monitor",
+                edidUUID: "test-uuid"))),
+            saleModelName: "G Pro 32U 2026"), to: defaults)
+
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             isMonitorAttached: { false })
+        await eventually { state.hasReceivedInitialSnapshot }
+        XCTAssertEqual(state.displayName, "G Pro 27U 2026")
+    }
+
     // MARK: - 音量拖动期间的状态隔离
 
     func testLiveVolumeDragDoesNotUpdateSnapshotAndIgnoresDeviceBroadcast() async {

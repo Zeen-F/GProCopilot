@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import GProCopilot
 
@@ -79,6 +80,66 @@ final class MonitorModelRegistryTests: XCTestCase {
     func testGPro32U2026ParticipatesInEDIDMatching() {
         XCTAssertTrue(MonitorModelRegistry.matchedModels.contains { $0.id == "G Pro 32U 2026" },
                       "已验证 EDID 的机型应参与匹配")
+    }
+
+    // MARK: - Sale name sanitization and matching
+
+    func testSanitizeSaleNameStripsBrandCategoryAndCollapsesWhitespace() {
+        XCTAssertEqual(
+            MonitorModelRegistry.sanitizeSaleName("REDMI 显示器 G Pro 27U 2026"),
+            "G Pro 27U 2026")
+        XCTAssertEqual(
+            MonitorModelRegistry.sanitizeSaleName("REDMI 显示器 G Pro 32U 2026"),
+            "G Pro 32U 2026")
+        XCTAssertEqual(
+            MonitorModelRegistry.sanitizeSaleName("小米显示器 G Pro 27U 2026"),
+            "G Pro 27U 2026")
+        XCTAssertEqual(
+            MonitorModelRegistry.sanitizeSaleName("  Xiaomi   Monitor   G Pro 27U 2026  "),
+            "G Pro 27U 2026")
+        XCTAssertEqual(
+            MonitorModelRegistry.sanitizeSaleName("REDMI 显示器"),
+            "REDMI 显示器",
+            "剥离后为空必须回退原始名称")
+        XCTAssertEqual(MonitorModelRegistry.sanitizeSaleName("小米显示器"), "小米显示器")
+        XCTAssertEqual(MonitorModelRegistry.sanitizeSaleName("   "), "")
+    }
+
+    func testSaleNameMatchesKnownModelsCaseInsensitively() {
+        XCTAssertEqual(
+            MonitorModelRegistry.model(forSaleName: "REDMI 显示器 G Pro 27U 2026")?.id,
+            MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(
+            MonitorModelRegistry.model(forSaleName: " g pro 27u 2026 ")?.id,
+            MonitorModelRegistry.gPro27U2026.id)
+        XCTAssertEqual(
+            MonitorModelRegistry.model(forSaleName: "REDMI 显示器 G Pro 32U 2026")?.id,
+            MonitorModelRegistry.gPro32U2026.id)
+        XCTAssertNil(MonitorModelRegistry.model(forSaleName: "REDMI 显示器"))
+        XCTAssertNil(MonitorModelRegistry.model(forSaleName: ""))
+    }
+
+    func testSavedMonitorDecodesLegacyJSONWithoutSaleModelName() throws {
+        let legacyJSON = """
+        {
+          "host": "192.0.2.20",
+          "port": 39876,
+          "deviceId": "\(String(repeating: "ab", count: 16))",
+          "model": "MiTV-MFFU1",
+          "adbSerial": null,
+          "packageName": "com.silencelee.agent"
+        }
+        """
+        let decoded = try JSONDecoder().decode(SavedMonitor.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.host, "192.0.2.20")
+        XCTAssertNil(decoded.profile)
+        XCTAssertNil(decoded.saleModelName)
+
+        var modern = decoded
+        modern.saleModelName = "G Pro 27U 2026"
+        let roundTrip = try JSONDecoder().decode(
+            SavedMonitor.self, from: JSONEncoder().encode(modern))
+        XCTAssertEqual(roundTrip, modern)
     }
 
     // MARK: - Parsing existing macOS attributes

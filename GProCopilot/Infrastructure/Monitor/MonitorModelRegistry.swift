@@ -113,6 +113,51 @@ enum MonitorModelRegistry {
         return allModels.first { $0.id == id }
     }
 
+    /// 清洗设备端 `dk_sale_name`：压缩空白并剥离前置品牌/品类词。
+    ///
+    /// 例：`REDMI 显示器 G Pro 27U 2026` → `G Pro 27U 2026`。
+    /// 如果剥离后为空，则回退为规范化空白后的原始字符串。
+    static func sanitizeSaleName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let collapsed = trimmed.split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        let prefixes = ["redmi", "xiaomi", "小米", "显示器", "monitor"]
+        var result = collapsed
+        while true {
+            let lower = result.lowercased()
+            var didStrip = false
+            for prefix in prefixes where lower.hasPrefix(prefix) {
+                let remainder = result.dropFirst(prefix.count)
+                // 英文前缀后紧跟英文/数字时视为词的一部分，避免误删。
+                if let first = remainder.first,
+                   prefix.unicodeScalars.allSatisfy({ $0.isASCII }),
+                   first.isASCII, first.isLetter || first.isNumber {
+                    continue
+                }
+                result = String(remainder).trimmingCharacters(in: .whitespacesAndNewlines)
+                didStrip = true
+                break
+            }
+            if !didStrip { break }
+        }
+        let stripped = result.split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        return stripped.isEmpty ? collapsed : stripped
+    }
+
+    /// 按清洗后的销售名称（忽略大小写）匹配注册表中的已知机型。
+    static func model(forSaleName raw: String?) -> MonitorModel? {
+        guard let raw else { return nil }
+        let normalized = sanitizeSaleName(raw)
+        guard !normalized.isEmpty else { return nil }
+        return allModels.first { model in
+            guard model.id != unidentified.id else { return false }
+            return model.id.caseInsensitiveCompare(normalized) == .orderedSame
+                || model.displayName.caseInsensitiveCompare(normalized) == .orderedSame
+        }
+    }
+
     static func resolve(_ result: MonitorEDIDReadResult) -> MonitorModelResolution {
         switch result {
         case .unavailable:

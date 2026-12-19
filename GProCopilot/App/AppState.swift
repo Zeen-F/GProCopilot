@@ -576,7 +576,9 @@ final class AppState: ObservableObject {
     var monitorEDIDIdentifier: String? { connection.monitorEDIDIdentifier }
     var displayName: String {
         let model = connection.activeMonitorModel
-        return model.isIdentified ? model.displayName : "GPro Copilot"
+        if model.isIdentified { return model.displayName }
+        if let sale = connection.activeSaleModelName, !sale.isEmpty { return sale }
+        return "GPro Copilot"
     }
     var monitorModelSubtitle: String { connection.activeMonitorModel.subtitle ?? "Monitor" }
 

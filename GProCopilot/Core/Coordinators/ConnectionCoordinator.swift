@@ -42,6 +42,8 @@ final class ConnectionCoordinator: ObservableObject {
     @Published private(set) var sessionState: MonitorSessionState = .disconnected
     @Published private(set) var activeMonitorModel: MonitorModel = MonitorModelRegistry.unidentified
     @Published private(set) var monitorEDIDIdentifier: String?
+    /// 无线识别到的销售名称（清洗后）；仅在无有效 EDID 档案时用于界面展示。
+    @Published private(set) var activeSaleModelName: String?
     @Published private(set) var isMonitorAttachedToMac = false
     @Published private(set) var agentUninstallState: AgentUninstallState = .idle
     @Published private(set) var agentUpgradeState: AgentUpgradeState = .idle
@@ -83,6 +85,8 @@ final class ConnectionCoordinator: ObservableObject {
     private let pendingAdbRestoreStore: PendingAdbRestoreStore
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
+    private var saleNameRefreshTask: Task<Void, Never>?
+    private var saleNameRefreshKey: String?
 
     init(session: MonitorSessionProtocol,
          provisioner: AdbProvisioner? = nil,
@@ -148,6 +152,7 @@ final class ConnectionCoordinator: ObservableObject {
     deinit {
         sessionTask?.cancel()
         reconnectTask?.cancel()
+        saleNameRefreshTask?.cancel()
         if isMonitoringNetwork {
             pathMonitor.cancel()
         }
@@ -273,6 +278,7 @@ final class ConnectionCoordinator: ObservableObject {
         workflowGeneration &+= 1
         let gen = workflowGeneration
         cancelAutomaticReconnect()
+        resetSaleNameRefresh()
         agentUninstallState = .idle
         isSetupInProgress = true
         setupError = nil
@@ -372,7 +378,11 @@ final class ConnectionCoordinator: ObservableObject {
 
         // 4. 持久化 SavedMonitor + EDID 档案
         let edidResult = edidReader()
-        let profile = MonitorProfile.make(from: edidResult)
+        let newProfile = MonitorProfile.make(from: edidResult)
+        // 同一 deviceId 重配且本次无 EDID 时，不得用 nil 覆盖既有档案/Sale 名称。
+        let previousSameDevice = savedMonitor?.deviceId == credentials.deviceId
+            ? savedMonitor : nil
+        let profile = newProfile ?? previousSameDevice?.profile
 
         let record = SavedMonitor(
             host: endpoint.canonicalHost,
@@ -381,7 +391,8 @@ final class ConnectionCoordinator: ObservableObject {
             model: candidate.model,
             adbSerial: candidate.serial,
             packageName: package,
-            profile: profile)
+            profile: profile,
+            saleModelName: previousSameDevice?.saleModelName)
         savedMonitor = record
         MonitorConnectionPreferences.save(record, to: defaults)
         candidates = []
@@ -391,6 +402,7 @@ final class ConnectionCoordinator: ObservableObject {
         failedUpgradeKeys.removeAll()
         refreshAttachmentState()
         rebuildActiveMonitorProfileCache()
+        scheduleSaleNameRefresh()
         onLog?(.info, "已配置并连接显示器 \(record.host)")
         cancelAutomaticReconnect()
         onConnected?()
@@ -404,6 +416,7 @@ final class ConnectionCoordinator: ObservableObject {
         guard let saved = savedMonitor else { return .aborted }
         workflowGeneration &+= 1
         let gen = workflowGeneration
+        resetSaleNameRefresh()
         agentUninstallState = .idle
         isSetupInProgress = true
         setupError = nil
@@ -542,6 +555,7 @@ final class ConnectionCoordinator: ObservableObject {
         refreshAttachmentState()
         refreshActiveMonitorProfileIfPossible()
         rebuildActiveMonitorProfileCache()
+        scheduleSaleNameRefresh()
         onLog?(.info, "已重新连接显示器 \(saved.host)")
         cancelAutomaticReconnect()
         onConnected?()
@@ -608,6 +622,7 @@ final class ConnectionCoordinator: ObservableObject {
     func forgetSavedMonitor() async {
         workflowGeneration &+= 1
         cancelAutomaticReconnect()
+        resetSaleNameRefresh()
         agentUninstallState = .idle
         let previous = savedMonitor
         let pendingCleanupHost: String?
@@ -762,14 +777,19 @@ final class ConnectionCoordinator: ObservableObject {
             cancelAutomaticReconnect()
             refreshAttachmentState()
             refreshActiveMonitorProfileIfPossible()
-        } else if case .failed = state,
-                  savedMonitor != nil,
-                  !isSetupInProgress,
-                  wasConnected {
-            // 已建立的会话异常断开时继续按上限重试；自动重连自身的失败由 restore 结果继续。
-            scheduleAutomaticReconnect()
+            rebuildActiveMonitorProfileCache()
+            scheduleSaleNameRefresh()
+        } else {
+            resetSaleNameRefresh()
+            if case .failed = state,
+               savedMonitor != nil,
+               !isSetupInProgress,
+               wasConnected {
+                // 已建立的会话异常断开时继续按上限重试；自动重连自身的失败由 restore 结果继续。
+                scheduleAutomaticReconnect()
+            }
+            rebuildActiveMonitorProfileCache()
         }
-        rebuildActiveMonitorProfileCache()
     }
 
     /// 只有当前会话已认证、端点与 `savedMonitor` 一致时才信任其 profile。
@@ -782,15 +802,78 @@ final class ConnectionCoordinator: ObservableObject {
     }
 
     private func rebuildActiveMonitorProfileCache() {
-        guard let saved = validatedSavedMonitor(),
-              let profile = saved.profile,
-              let model = profile.resolvedModel else {
+        guard let saved = savedMonitor else {
             activeMonitorModel = MonitorModelRegistry.unidentified
             monitorEDIDIdentifier = nil
+            activeSaleModelName = nil
             return
         }
-        activeMonitorModel = model
-        monitorEDIDIdentifier = profile.edidIdentifier
+        let endpointMatches = authenticatedEndpoint.map {
+            $0.canonicalHost == saved.host && Int($0.port) == saved.port
+        } ?? false
+        // 已识别的有线 EDID 档案在在线/离线冷启动下都优先于无线销售名称；
+        // 只有在线且端点匹配时才暴露 EDID 标识。Unknown 档案不算已识别，不能屏蔽销售名称。
+        if let profile = saved.profile,
+           let model = profile.resolvedModel,
+           model.isIdentified {
+            activeMonitorModel = model
+            monitorEDIDIdentifier = endpointMatches ? profile.edidIdentifier : nil
+            activeSaleModelName = nil
+            return
+        }
+        if let rawSale = saved.saleModelName {
+            let sale = MonitorModelRegistry.sanitizeSaleName(rawSale)
+            if !sale.isEmpty {
+                activeMonitorModel = MonitorModelRegistry.model(forSaleName: sale)
+                    ?? MonitorModelRegistry.unidentified
+                monitorEDIDIdentifier = nil
+                activeSaleModelName = sale
+                return
+            }
+        }
+        activeMonitorModel = MonitorModelRegistry.unidentified
+        monitorEDIDIdentifier = nil
+        activeSaleModelName = nil
+    }
+
+    // MARK: - 无线销售名称识别
+
+    private func resetSaleNameRefresh() {
+        saleNameRefreshTask?.cancel()
+        saleNameRefreshTask = nil
+        saleNameRefreshKey = nil
+    }
+
+    /// 已认证会话建立且 Agent 支持 systemSettings 时，异步读取 `dk_sale_name`。
+    /// 失败静默降级，不阻塞连接与控制链路；只使用销售名称，不使用可被用户修改的 `dk_device_name`。
+    private func scheduleSaleNameRefresh() {
+        guard let saved = validatedSavedMonitor(),
+              let deviceId = saved.deviceId, !deviceId.isEmpty,
+              capabilities.systemSettings else { return }
+        let key = "\(saved.host):\(saved.port)|\(deviceId)"
+        if saleNameRefreshKey == key { return }
+        saleNameRefreshKey = key
+        let session = session
+        let generation = workflowGeneration
+        let host = saved.host
+        let port = saved.port
+        saleNameRefreshTask = Task { [weak self] in
+            let raw = (try? await session.getSetting("dk_sale_name", namespace: "system")) ?? ""
+            guard let self, !Task.isCancelled else { return }
+            self.saleNameRefreshTask = nil
+            guard self.workflowGeneration == generation,
+                  self.savedMonitor?.deviceId == deviceId,
+                  let current = self.validatedSavedMonitor(),
+                  current.host == host, current.port == port else { return }
+            let cleaned = MonitorModelRegistry.sanitizeSaleName(raw)
+            guard !cleaned.isEmpty, current.saleModelName != cleaned else { return }
+            var record = current
+            record.saleModelName = cleaned
+            self.savedMonitor = record
+            MonitorConnectionPreferences.save(record, to: self.defaults)
+            self.rebuildActiveMonitorProfileCache()
+            self.onLog?(.info, "无线机型已更新：\(cleaned)")
+        }
     }
 
     // MARK: - 候选排序
