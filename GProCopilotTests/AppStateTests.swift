@@ -813,6 +813,47 @@ final class AppStateTests: XCTestCase {
         await eventually { state.snapshot.volume == 55 }
     }
 
+    func testBacklightDragDisconnectResetsIsolationAndSnapshotResumesAfterReconnect() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshPage("overview")
+        await eventually { state.snapshot.backlight == 60 }
+
+        state.beginMonitorBacklightDrag()
+        await session.setConnected(false)
+        await eventually { !state.isConnected }
+
+        await session.setConnected(true)
+        await eventually { state.isConnected }
+        await session.emitDeviceState(MonitorDeviceState(volume: nil, muted: nil, backlight: 42))
+        await eventually { state.snapshot.backlight == 42 }
+    }
+
+    func testEndBacklightDragSyncsLatestPipelineSnapshot() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshPage("overview")
+        await eventually { state.snapshot.backlight == 60 }
+
+        state.beginMonitorBacklightDrag()
+        state.setPictureSlider(
+            title: "背光",
+            value: 72,
+            jniKey: "g_disp__disp_back_light",
+            settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+            live: true)
+        await eventually { await session.writes.contains("backlight=72") }
+        XCTAssertEqual(state.snapshot.backlight, 60,
+                       "live 拖动期间全局快照应保持旧值")
+
+        state.endMonitorBacklightDrag()
+        await eventually { state.snapshot.backlight == 72 }
+    }
+
     // MARK: - 游戏子场景与事务级写入
 
     func testGamePresetSelectionOnlyHighlightsInGameAndSwitchesDirectly() async {

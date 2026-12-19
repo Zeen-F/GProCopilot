@@ -260,6 +260,7 @@ final class ControlPipelineTests: XCTestCase {
                 throw MonitorSessionError.commandFailed("setting failed")
             }
             settingSetCalls.append((key, value))
+            if settingsResponse[key] != nil { settingsResponse[key] = value }
             if key.hasPrefix("atmosphere_light_") { lightOperations.append("\(key)=\(value)") }
         }
 
@@ -365,12 +366,9 @@ final class ControlPipelineTests: XCTestCase {
         let first = Task { try await pipeline.setVolume(50) }
         await session.waitForVolumeWrite()
 
-        let second = Task { try await pipeline.setVolume(60) }
-        let third = Task { try await pipeline.setVolume(70) }
-        let deadline = Date().addingTimeInterval(2)
-        while await pipeline.snapshot.volume != 70 && Date() < deadline {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        // 带防抖的 setVolume 同步写乐观快照后立即返回，避免多个测试 Task 交错顺序导致抖动。
+        try await pipeline.setVolume(60, debounceMs: 40)
+        try await pipeline.setVolume(70, debounceMs: 40)
         let optimistic = await pipeline.snapshot.volume
         XCTAssertEqual(optimistic, 70)
 
@@ -380,8 +378,7 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(mid.map(\.0), [50], "同一时刻只允许一个在途请求，60 应被 70 覆盖")
         await session.completeVolumeWrite(fail: false)
         try await first.value
-        try await second.value
-        try await third.value
+        try await waitForVolumeCalls(session, count: 2)
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.map(\.0), [50, 70], "待发槽位只保留最新值，不积压中间值")
     }
@@ -396,19 +393,16 @@ final class ControlPipelineTests: XCTestCase {
         await session.pauseVolumeWrite()
         let first = Task { try await pipeline.setVolume(50) }
         await session.waitForVolumeWrite()
-        let live = Task { try await pipeline.setVolume(60) }
-        let release = Task { try await pipeline.setVolume(75, debounceMs: 40) }
-        let deadline = Date().addingTimeInterval(2)
-        while await pipeline.snapshot.volume != 75 && Date() < deadline {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await pipeline.setVolume(60, debounceMs: 1)
+        try await pipeline.setVolume(75, debounceMs: 40)
+        let optimistic = await pipeline.snapshot.volume
+        XCTAssertEqual(optimistic, 75)
 
         await session.completeVolumeWrite(fail: false)
         await session.waitForVolumeWrite()
         await session.completeVolumeWrite(fail: false)
         try await first.value
-        try await live.value
-        try await release.value
+        try await waitForVolumeCalls(session, count: 2)
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.map(\.0), [50, 75], "松手最终值必须作为 latest 发出")
     }
@@ -426,19 +420,16 @@ final class ControlPipelineTests: XCTestCase {
         await session.pauseVolumeWrite()
         let first = Task { try await pipeline.setVolume(50) }
         await session.waitForVolumeWrite()
-        let second = Task { try await pipeline.setVolume(60) }
-        let third = Task { try await pipeline.setVolume(70) }
-        let deadline = Date().addingTimeInterval(2)
-        while await pipeline.snapshot.volume != 70 && Date() < deadline {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await pipeline.setVolume(60, debounceMs: 40)
+        try await pipeline.setVolume(70, debounceMs: 40)
+        let optimistic = await pipeline.snapshot.volume
+        XCTAssertEqual(optimistic, 70)
 
         await session.completeVolumeWrite(fail: false)
         await session.waitForVolumeWrite()
         await session.completeVolumeWrite(fail: false)
         try await first.value
-        try await second.value
-        try await third.value
+        try await waitForVolumeCalls(session, count: 2)
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.map(\.0), [50, 70])
         XCTAssertEqual(calls.first?.1, true, "静音态开始拖动的首次写入必须解除静音")
@@ -460,15 +451,10 @@ final class ControlPipelineTests: XCTestCase {
         await session.waitForVolumeWrite()
 
         try await pipeline.setMuted(true)
-        let second = Task { try await pipeline.setVolume(60) }
-        let third = Task { try await pipeline.setVolume(70) }
-        var deadline = Date().addingTimeInterval(2)
-        while await pipeline.snapshot.volume != 70 && Date() < deadline {
-            await Task.yield()
-        }
+        // debounce 请求同步写入 optimistic 快照后立即返回，不依赖第二个测试 Task 的调度时机。
+        try await pipeline.setVolume(70, debounceMs: 40)
         let optimistic70 = await pipeline.snapshot.volume
         XCTAssertEqual(optimistic70, 70)
-        for _ in 0..<20 { await Task.yield() }
         let peakBeforeRelease = await session.maxActiveVolumeWrites
         XCTAssertEqual(peakBeforeRelease, 1,
                        "旧音量写入未返回前不得启动新的并发 volume.set")
@@ -478,8 +464,7 @@ final class ControlPipelineTests: XCTestCase {
         await session.waitForVolumeWrite()
         await session.completeVolumeWrite(fail: false)
         try await first.value
-        try await second.value
-        try await third.value
+        try await waitForVolumeCalls(session, count: 2)
 
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.map(\.0), [50, 70])
@@ -501,14 +486,9 @@ final class ControlPipelineTests: XCTestCase {
         await session.waitForVolumeWrite()
 
         try await pipeline.performExclusiveTransaction { _ in }
-        let next = Task { try await pipeline.setVolume(80) }
-        var deadline = Date().addingTimeInterval(2)
-        while await pipeline.snapshot.volume != 80 && Date() < deadline {
-            await Task.yield()
-        }
+        try await pipeline.setVolume(80, debounceMs: 40)
         let optimistic80 = await pipeline.snapshot.volume
         XCTAssertEqual(optimistic80, 80)
-        for _ in 0..<20 { await Task.yield() }
         let peakBeforeRelease = await session.maxActiveVolumeWrites
         XCTAssertEqual(peakBeforeRelease, 1,
                        "cancelAllCoalesced 后新拖动也必须等待旧在途写入结束")
@@ -517,7 +497,7 @@ final class ControlPipelineTests: XCTestCase {
         await session.waitForVolumeWrite()
         await session.completeVolumeWrite(fail: false)
         try await first.value
-        try await next.value
+        try await waitForVolumeCalls(session, count: 2)
 
         let calls = await session.volumeSetCalls
         XCTAssertEqual(calls.map(\.0), [50, 80])

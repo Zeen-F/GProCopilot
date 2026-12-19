@@ -1,6 +1,71 @@
 import Foundation
 import SwiftUI
 
+/// `ControlSlider` 的纯值拖动状态，便于隔离生命周期清理并单测。
+struct ControlSliderDragState: Equatable {
+    private(set) var isDragging = false
+    private(set) var dragChangeCount = 0
+    private(set) var didLiveWrite = false
+    private(set) var lastLiveSent: Int?
+    private(set) var lastLiveWriteAt = Date.distantPast
+
+    mutating func begin() {
+        isDragging = true
+        dragChangeCount = 0
+        didLiveWrite = false
+        lastLiveSent = nil
+        lastLiveWriteAt = .distantPast
+    }
+
+    mutating func recordChange(target: Int,
+                               now: Date,
+                               throttleInterval: TimeInterval,
+                               hasLiveChange: Bool) -> Int? {
+        guard isDragging else { return nil }
+        dragChangeCount += 1
+        guard dragChangeCount >= 2, hasLiveChange else { return nil }
+        guard target != lastLiveSent else { return nil }
+        if throttleInterval > 0 {
+            guard now.timeIntervalSince(lastLiveWriteAt) >= throttleInterval else { return nil }
+            lastLiveWriteAt = now
+        }
+        didLiveWrite = true
+        lastLiveSent = target
+        return target
+    }
+
+    enum FinishOutcome: Equatable {
+        case none
+        case commit(Int, isDiscrete: Bool)
+    }
+
+    mutating func finish(target: Int,
+                         externalValue: Int?,
+                         commitOnFinish: Bool,
+                         forceCommit: Bool = false) -> FinishOutcome {
+        guard isDragging else { return .none }
+        let shouldCommit = commitOnFinish
+            && (forceCommit || didLiveWrite || target != (externalValue ?? target))
+        let isDiscrete = !didLiveWrite && dragChangeCount <= 1
+        reset()
+        return shouldCommit ? .commit(target, isDiscrete: isDiscrete) : .none
+    }
+
+    mutating func cancel() -> Bool {
+        guard isDragging else { return false }
+        reset()
+        return true
+    }
+
+    private mutating func reset() {
+        isDragging = false
+        dragChangeCount = 0
+        didLiveWrite = false
+        lastLiveSent = nil
+        lastLiveWriteAt = .distantPast
+    }
+}
+
 struct ControlSlider: View {
     let title: String
     var systemImage: String? = nil
@@ -23,11 +88,7 @@ struct ControlSlider: View {
     let onCommit: (Int) -> Void
 
     @State private var sliderValue: Double
-    @State private var isDragging = false
-    @State private var dragChangeCount = 0
-    @State private var didLiveWrite = false
-    @State private var lastLiveSent: Int?
-    @State private var lastLiveWriteAt = Date.distantPast
+    @State private var dragState = ControlSliderDragState()
     @State private var didSyncInitialValue = false
 
     init(
@@ -65,7 +126,7 @@ struct ControlSlider: View {
 
     private var displayedText: String {
         guard value != nil else { return "—" }
-        let shown = Int((isDragging ? sliderValue : Double(value ?? 0)).rounded())
+        let shown = Int((dragState.isDragging ? sliderValue : Double(value ?? 0)).rounded())
         if let valueFormatter { return valueFormatter(shown) }
         return "\(shown)\(unit)"
     }
@@ -101,27 +162,25 @@ struct ControlSlider: View {
                     in: range,
                     onEditingChanged: { editing in
                         if editing {
-                            isDragging = true
-                            dragChangeCount = 0
-                            didLiveWrite = false
-                            lastLiveSent = nil
-                            lastLiveWriteAt = .distantPast
+                            dragState.begin()
                             onEditingBegan?()
                         } else {
                             let target = Int(sliderValue.rounded())
                             sliderValue = Double(target)
                             // 先结束拖动态，再提交最终值，确保提交时的全局快照更新不被隔离。
                             onEditingEnded?()
-                            let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
-                            if isDiscreteJump, let onDiscreteCommit {
-                                onDiscreteCommit(target)
-                            } else {
-                                onCommit(target)
+                            let outcome = dragState.finish(
+                                target: target,
+                                externalValue: value,
+                                commitOnFinish: true,
+                                forceCommit: true)
+                            if case .commit(let target, let isDiscrete) = outcome {
+                                if isDiscrete, let onDiscreteCommit {
+                                    onDiscreteCommit(target)
+                                } else {
+                                    onCommit(target)
+                                }
                             }
-                            isDragging = false
-                            dragChangeCount = 0
-                            didLiveWrite = false
-                            lastLiveSent = nil
                         }
                     }
                 )
@@ -134,28 +193,20 @@ struct ControlSlider: View {
                     didSyncInitialValue = true
                 }
                 .onChange(of: sliderValue) { _, newValue in
-                    guard isDragging else { return }
-                    dragChangeCount += 1
-                    guard dragChangeCount >= 2, let onLiveChange else { return }
                     let target = Int(newValue.rounded())
-                    guard target != lastLiveSent else { return }
-                    if liveThrottleInterval > 0 {
-                        let now = Date()
-                        guard now.timeIntervalSince(lastLiveWriteAt) >= liveThrottleInterval else {
-                            return
-                        }
-                        lastLiveWriteAt = now
-                    }
-                    didLiveWrite = true
-                    lastLiveSent = target
-                    onLiveChange(target)
+                    guard let live = dragState.recordChange(
+                        target: target,
+                        now: Date(),
+                        throttleInterval: liveThrottleInterval,
+                        hasLiveChange: onLiveChange != nil) else { return }
+                    onLiveChange?(live)
                 }
                 .onChange(of: value) { _, newValue in
                     let target = Double(newValue)
-                    guard !isDragging else { return }
+                    guard !dragState.isDragging else { return }
                     guard sliderValue != target else { return }
                     guard ControlSlider.shouldAnimateExternalValueChange(
-                        isDragging: isDragging,
+                        isDragging: dragState.isDragging,
                         didSyncInitialValue: didSyncInitialValue) else {
                         sliderValue = target
                         return
@@ -178,21 +229,39 @@ struct ControlSlider: View {
             }
         }
         .opacity(isEnabled || value == nil ? 1 : 0.55)
+        .onChange(of: value) { _, newValue in
+            guard newValue == nil else { return }
+            cancelDrag()
+        }
+        .onChange(of: isEnabled) { _, enabled in
+            guard !enabled else { return }
+            cancelDrag()
+        }
         .onDisappear {
             // 视图在拖动中消失（如页面切换/面板收起）时收口：有 live 写入或数值已变化则提交最终值，避免丢值或停旧值。
-            guard isDragging else { return }
+            guard dragState.isDragging else { return }
             let target = Int(sliderValue.rounded())
-            let shouldCommit = didLiveWrite || target != (value ?? target)
-            isDragging = false
+            let outcome = dragState.finish(
+                target: target,
+                externalValue: value,
+                commitOnFinish: true)
             onEditingEnded?()
-            if shouldCommit {
-                let isDiscreteJump = !didLiveWrite && dragChangeCount <= 1
-                if isDiscreteJump, let onDiscreteCommit {
+            switch outcome {
+            case .none:
+                if let value { sliderValue = Double(value) }
+            case .commit(let target, let isDiscrete):
+                if isDiscrete, let onDiscreteCommit {
                     onDiscreteCommit(target)
                 } else {
                     onCommit(target)
                 }
             }
         }
+    }
+
+    private func cancelDrag() {
+        guard dragState.cancel() else { return }
+        if let value { sliderValue = Double(value) }
+        onEditingEnded?()
     }
 }

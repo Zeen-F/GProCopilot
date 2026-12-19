@@ -240,7 +240,7 @@ struct CapsuleSlider: View {
         let commitValue = editing.value.map { Int($0.rounded()) }
         let shouldCommit = commitPending
             && (editing.hasLiveWrite || (commitValue != nil && commitValue != value))
-        editing.cancel()
+        _ = editing.cancel()
         onEditingEnded?()
         if shouldCommit, let commitValue {
             setFill(Double(commitValue), animated: false)

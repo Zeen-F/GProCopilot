@@ -931,6 +931,46 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(coord.isSetupInProgress)
     }
 
+    func testRestoreAndForgetAreRejectedWhileSetupIsInProgress() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x63)
+        let started = ConnectionCallRecorder()
+        let gate = DispatchSemaphore(value: 0)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in
+                started.append(package)
+                gate.wait()
+                return .success(package)
+            },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable })
+
+        let setupTask = Task {
+            await coord.setupMonitor(MonitorCandidate(
+                host: "192.0.2.63", model: "MiTV-MFFU1", manufacturer: "Xiaomi", serial: nil))
+        }
+        let entered = await waitUntil { !started.values.isEmpty }
+        XCTAssertTrue(entered)
+        XCTAssertTrue(coord.isSetupInProgress)
+
+        let restoreOutcome = await coord.restoreSavedMonitor()
+        XCTAssertEqual(restoreOutcome, .aborted)
+        let didForget = await coord.forgetSavedMonitor()
+        XCTAssertFalse(didForget)
+        XCTAssertTrue(coord.isSetupInProgress)
+
+        gate.signal()
+        await setupTask.value
+        XCTAssertFalse(coord.isSetupInProgress)
+        XCTAssertEqual(coord.savedMonitor?.deviceId, credentials.deviceId)
+    }
+
+    // MARK: - 网络变化与自动重连
     // MARK: - 网络变化与自动重连
 
 

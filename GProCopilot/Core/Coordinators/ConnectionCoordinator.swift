@@ -414,7 +414,7 @@ final class ConnectionCoordinator: ObservableObject {
 
     @discardableResult
     func restoreSavedMonitor(forceUpgradeAttempt: Bool = false) async -> SavedRestoreOutcome {
-        guard !isAgentUpgradeInProgress else { return .aborted }
+        guard !isAgentUpgradeInProgress, !isSetupInProgress else { return .aborted }
         guard let saved = savedMonitor else { return .aborted }
         workflowGeneration &+= 1
         let gen = workflowGeneration
@@ -623,6 +623,10 @@ final class ConnectionCoordinator: ObservableObject {
 
     @discardableResult
     func forgetSavedMonitor(preservingUninstallState: Bool = false) async -> Bool {
+        if isSetupInProgress && !isAgentUpgradeInProgress && !preservingUninstallState {
+            onLog?(.warn, "正在配置或卸载显示器，暂不能忘记已保存的显示器")
+            return false
+        }
         workflowGeneration &+= 1
         cancelAutomaticReconnect()
         resetSaleNameRefresh()

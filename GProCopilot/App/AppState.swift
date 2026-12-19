@@ -196,6 +196,7 @@ final class AppState: ObservableObject {
             guard let self, !state.isConnected else { return }
             // 会话断开/失效时兜底释放拖动隔离，避免快照广播被永久屏蔽。
             self.isMonitorVolumeDragging = false
+            self.isMonitorBacklightDragging = false
         }
         .store(in: &cancellables)
         presets.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -788,11 +789,15 @@ final class AppState: ObservableObject {
 
     func endMonitorVolumeDrag() {
         isMonitorVolumeDragging = false
+        syncSnapshotAfterDrag { $0.isMonitorVolumeDragging }
+    }
+
+    private func syncSnapshotAfterDrag(isStillDragging: @escaping @MainActor (AppState) -> Bool) {
         let revision = snapshotRevision
         Task { @MainActor [weak self] in
             guard let self else { return }
             let latest = await self.pipeline.snapshot
-            guard !self.isMonitorVolumeDragging, self.snapshotRevision == revision else { return }
+            guard !isStillDragging(self), self.snapshotRevision == revision else { return }
             if latest != self.snapshot {
                 self.snapshot = latest
             }
@@ -855,6 +860,7 @@ final class AppState: ObservableObject {
 
     func endMonitorBacklightDrag() {
         isMonitorBacklightDragging = false
+        syncSnapshotAfterDrag { $0.isMonitorBacklightDragging }
     }
 
     func setColorGain(title: String, settingsKey: String, jniKey: String, value: Int) {
