@@ -1281,7 +1281,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         try credsStore.save(credentials)
         let unknownResult: MonitorEDIDReadResult = .available(MonitorEDIDIdentity(
             manufacturer: "XMI",
-            productID: 0x300A,
+            productID: 0x1234,
             productName: "Mi Monitor",
             edidUUID: "unknown-uuid"))
         let saved = SavedMonitor(
