@@ -33,7 +33,8 @@ struct AppSidebar: View {
                                 SidebarRow(
                                     page: page,
                                     selected: selection == page,
-                                    enabled: !page.needsConnection || state.isConnected
+                                    enabled: !page.needsConnection || state.isConnected,
+                                    showsUpdateDot: page == .settings && state.hasUnignoredUpdate
                                 ) {
                                     selection = page
                                 }
@@ -158,6 +159,7 @@ private struct SidebarRow: View {
     let page: NativePage
     let selected: Bool
     let enabled: Bool
+    let showsUpdateDot: Bool
     let action: () -> Void
 
     @State private var hovering = false
@@ -173,6 +175,12 @@ private struct SidebarRow: View {
                 Text(page.title)
                     .font(.system(size: 13, weight: selected ? .medium : .regular))
                 Spacer(minLength: 0)
+                if showsUpdateDot {
+                    Circle()
+                        .fill(selected ? Color.white.opacity(0.9) : AppColors.accent)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)

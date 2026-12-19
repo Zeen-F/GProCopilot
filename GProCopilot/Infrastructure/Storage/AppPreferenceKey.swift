@@ -36,5 +36,6 @@ enum AppPreferenceKey {
     static let updateAutoCheckEnabled = "gpro.update.autoCheckEnabled"
     static let updateLastCheckedAt = "gpro.update.lastCheckedAt"
     static let updateIgnoredVersion = "gpro.update.ignoredVersion"
+    static let updateCachedRelease = "gpro.update.cachedRelease"
     static let updateRateLimitUntil = "gpro.update.rateLimitUntil"
 }

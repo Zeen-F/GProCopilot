@@ -588,6 +588,128 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(service.hasUnignoredUpdate)
     }
 
+    func testServicePersistsAndRestoresCachedReleaseOnColdStart() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestManifestData()
+        let service = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                  fetch: { _ in (data, updateTestResponse()) })
+
+        await service.checkForUpdates(userInitiated: false)
+        guard case .available(let info) = service.state else {
+            XCTFail("应发现可用更新")
+            return
+        }
+        XCTAssertNotNil(defaults.data(forKey: AppPreferenceKey.updateCachedRelease))
+
+        let recorder = UpdateTestRequestRecorder()
+        let restored = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                   fetch: { request in
+            recorder.record(request)
+            throw URLError(.notConnectedToInternet)
+        })
+        guard case .available(let restoredInfo) = restored.state else {
+            XCTFail("冷启动应恢复缓存的可用更新")
+            return
+        }
+        XCTAssertEqual(restoredInfo, info)
+        XCTAssertTrue(restored.hasUnignoredUpdate)
+        XCTAssertEqual(recorder.count, 0, "恢复缓存不应触发网络请求")
+    }
+
+    func testServiceDropsCachedReleaseWhenCurrentVersionCatchesUp() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestManifestData()
+        let service = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                  fetch: { _ in (data, updateTestResponse()) })
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertNotNil(defaults.data(forKey: AppPreferenceKey.updateCachedRelease))
+
+        let upgraded = makeService(currentVersion: "1.0.6", defaults: defaults, logger: logger,
+                                   fetch: { _ in
+            XCTFail("不应发起网络请求")
+            throw URLError(.badURL)
+        })
+        XCTAssertEqual(upgraded.state, .idle)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateCachedRelease))
+    }
+
+    func testServiceDropsCachedReleaseWhenVersionIgnoredOnColdStart() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestManifestData()
+        let service = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                  fetch: { _ in (data, updateTestResponse()) })
+        await service.checkForUpdates(userInitiated: false)
+        XCTAssertNotNil(defaults.data(forKey: AppPreferenceKey.updateCachedRelease))
+        defaults.set("1.0.6", forKey: AppPreferenceKey.updateIgnoredVersion)
+
+        let restarted = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                    fetch: { _ in
+            XCTFail("忽略版本后冷启动不应恢复缓存")
+            throw URLError(.badURL)
+        })
+        XCTAssertEqual(restarted.state, .idle)
+        XCTAssertFalse(restarted.hasUnignoredUpdate)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateCachedRelease))
+    }
+
+    func testServiceClearsCachedReleaseWhenUpToDateOrNoRelease() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let availableData = updateTestManifestData()
+        let sameVersionData = updateTestManifestData(tag: "v1.0.5", version: "1.0.5")
+        let prereleaseData = updateTestManifestData(tag: "v1.1.0-beta.1", version: "1.1.0-beta.1")
+        var fetchData = availableData
+        let service = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                  fetch: { _ in (fetchData, updateTestResponse()) })
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertNotNil(defaults.data(forKey: AppPreferenceKey.updateCachedRelease))
+
+        fetchData = sameVersionData
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .upToDate)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateCachedRelease))
+
+        fetchData = availableData
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertNotNil(defaults.data(forKey: AppPreferenceKey.updateCachedRelease))
+        fetchData = prereleaseData
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(service.state, .upToDate)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateCachedRelease))
+    }
+
+    func testIgnoreClearsUnignoredUpdateAndCachedRelease() async throws {
+        let defaults = makeDefaults()
+        let logger = try makeLogger()
+        let data = updateTestManifestData()
+        let service = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                  fetch: { _ in (data, updateTestResponse()) })
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger,
+                             updateService: service)
+        await service.checkForUpdates(userInitiated: true)
+        XCTAssertTrue(state.hasUnignoredUpdate)
+
+        state.presentReleaseNotes()
+        state.ignoreAvailableUpdate()
+        XCTAssertFalse(state.isReleaseNotesPresented)
+        XCTAssertFalse(state.hasUnignoredUpdate)
+        XCTAssertEqual(state.updateState, .idle)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateCachedRelease))
+
+        let restarted = makeService(currentVersion: "1.0.5", defaults: defaults, logger: logger,
+                                    fetch: { _ in
+            XCTFail("忽略版本后冷启动不应恢复缓存")
+            throw URLError(.badURL)
+        })
+        XCTAssertEqual(restarted.state, .idle)
+        XCTAssertFalse(restarted.hasUnignoredUpdate)
+    }
+
     func testServiceDeduplicatesConcurrentChecks() async throws {
         let defaults = makeDefaults()
         let logger = try makeLogger()

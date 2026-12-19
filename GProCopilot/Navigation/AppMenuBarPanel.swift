@@ -92,20 +92,22 @@ struct AppMenuBarPanel: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(AppColors.secondaryText)
                     .frame(width: 28, height: 28)
-                    .overlay(alignment: .topTrailing) {
-                        if state.hasUnignoredUpdate {
-                            Circle()
-                                .fill(AppColors.accent)
-                                .frame(width: 6, height: 6)
-                                .offset(x: -4, y: 4)
-                                .accessibilityHidden(true)
-                        }
-                    }
                     .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .frame(width: 28, height: 28, alignment: .center)
+            .overlay(alignment: .topTrailing) {
+                if state.hasUnignoredUpdate {
+                    Circle()
+                        .fill(AppColors.accent)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -4, y: 4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityLabel("更多操作")
             .help("更多操作")
         }

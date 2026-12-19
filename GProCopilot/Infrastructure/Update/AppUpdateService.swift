@@ -71,6 +71,7 @@ final class AppUpdateService: ObservableObject {
         self.openURL = openURL
         self.installer = installer
         self.ignoredVersion = defaults.string(forKey: AppPreferenceKey.updateIgnoredVersion)
+        self.restoreCachedReleaseIfNeeded()
     }
 
     var hasUnignoredUpdate: Bool {
@@ -103,6 +104,7 @@ final class AppUpdateService: ObservableObject {
 
             guard let release else {
                 state = userInitiated ? .upToDate : .idle
+                clearCachedRelease()
                 return
             }
             guard let current = AppVersion(currentVersion),
@@ -118,13 +120,16 @@ final class AppUpdateService: ObservableObject {
                                                  ignoredVersion: ignoredVersion,
                                                  userInitiated: userInitiated) {
                     state = .available(release)
+                    storeCachedRelease(release)
                     logger.log(.info, module: "Update", "发现新版本 \(latest.displayString)")
                 } else {
                     state = .idle
+                    clearCachedReleaseIfMatches(latest.displayString)
                     logger.log(.info, module: "Update", "发现已忽略版本 \(latest.displayString)，不提示")
                 }
             } else {
                 state = userInitiated ? .upToDate : .idle
+                clearCachedRelease()
             }
         } catch {
             if case AppUpdateError.rateLimited(let resetAt) = error {
@@ -192,6 +197,7 @@ final class AppUpdateService: ObservableObject {
         let normalized = AppVersion(version)?.displayString ?? version
         ignoredVersion = normalized
         defaults.set(normalized, forKey: AppPreferenceKey.updateIgnoredVersion)
+        clearCachedReleaseIfMatches(version)
         logger.log(.info, module: "Update", "已忽略版本 \(normalized)")
         if case .available(let info) = state,
            AppVersion(info.version) == AppVersion(normalized) {
@@ -202,6 +208,41 @@ final class AppUpdateService: ObservableObject {
     func openReleasePage(_ info: AppReleaseInfo) {
         logger.log(.info, module: "Update", "打开更新下载：\(info.downloadURL.absoluteString)")
         openURL(info.downloadURL)
+    }
+
+    private func restoreCachedReleaseIfNeeded() {
+        let key = AppPreferenceKey.updateCachedRelease
+        guard defaults.object(forKey: key) != nil else { return }
+        guard let data = defaults.data(forKey: key),
+              let cached = try? JSONDecoder().decode(AppReleaseInfo.self, from: data),
+              let cachedVersion = AppVersion(cached.version),
+              let current = AppVersion(currentVersion),
+              cachedVersion > current,
+              AppUpdatePolicy.shouldPresent(version: cachedVersion,
+                                            ignoredVersion: ignoredVersion,
+                                            userInitiated: false) else {
+            clearCachedRelease()
+            return
+        }
+        state = .available(cached)
+    }
+
+    private func storeCachedRelease(_ release: AppReleaseInfo) {
+        guard let data = try? JSONEncoder().encode(release) else { return }
+        defaults.set(data, forKey: AppPreferenceKey.updateCachedRelease)
+    }
+
+    private func clearCachedRelease() {
+        defaults.removeObject(forKey: AppPreferenceKey.updateCachedRelease)
+    }
+
+    private func clearCachedReleaseIfMatches(_ version: String) {
+        guard let data = defaults.data(forKey: AppPreferenceKey.updateCachedRelease),
+              let cached = try? JSONDecoder().decode(AppReleaseInfo.self, from: data),
+              AppVersion(cached.version) == AppVersion(version) else {
+            return
+        }
+        clearCachedRelease()
     }
 
     private func storedDate(forKey key: String) -> Date? {

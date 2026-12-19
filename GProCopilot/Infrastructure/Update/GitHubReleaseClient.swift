@@ -1,7 +1,7 @@
 import Foundation
 
 /// 解析后的稳定版发布信息；下载地址与可选校验和来自静态清单。
-struct AppReleaseInfo: Equatable, Sendable {
+struct AppReleaseInfo: Codable, Equatable, Sendable {
     let version: String
     let tagName: String
     let title: String
