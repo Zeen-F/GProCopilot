@@ -18,14 +18,55 @@ private final class ConnectionCallRecorder: @unchecked Sendable {
     }
 }
 
+private final class DurationRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [Duration] = []
+
+    func append(_ duration: Duration) {
+        lock.lock()
+        entries.append(duration)
+        lock.unlock()
+    }
+
+    var values: [Duration] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
+private final class DiagnosticEventRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [ConnectionDiagnosticEvent] = []
+
+    func append(_ event: ConnectionDiagnosticEvent) {
+        lock.lock()
+        entries.append(event)
+        lock.unlock()
+    }
+
+    var values: [ConnectionDiagnosticEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
+
 @MainActor
 final class ConnectionCoordinatorTests: XCTestCase {
     private actor StubSession: MonitorSessionProtocol {
         var state: MonitorSessionState = .disconnected
         var connectError: Error?
+        var connectFailuresRemaining: Int?
         var capabilities: MonitorCapabilities = .full
         var systemSettings: [String: String] = [:]
         var globalSettings: [String: String] = [:]
+        var getSettingErrors: [String: Error] = [:]
+        var pingError: Error?
+        var holdsConnectAttempts = false
+        private var connectAttempts = 0
+        private var heldConnectContinuations: [(Int, CheckedContinuation<Void, Error>)] = []
+        private var lastFailureDetailValue: DiagnosticErrorDetail?
         private(set) var connectCalls: [(AgentEndpoint, AgentCredentials)] = []
         private(set) var disconnectCount = 0
         private(set) var getSettingCalls: [(String, String)] = []
@@ -36,9 +77,34 @@ final class ConnectionCoordinatorTests: XCTestCase {
         private var pendingFailureStates: [MonitorSessionState] = []
 
         func setConnectError(_ error: Error?) { connectError = error }
+        func setConnectFailures(_ count: Int?) { connectFailuresRemaining = count }
+        func failGetSetting(_ key: String, error: Error = MonitorSessionError.commandFailed("get failed")) {
+            getSettingErrors[key] = error
+        }
+        func setPingError(_ error: Error?) { pingError = error }
+        func setLastFailureDetail(_ detail: DiagnosticErrorDetail?) { lastFailureDetailValue = detail }
         func setCapabilities(_ value: MonitorCapabilities) { capabilities = value }
         func setSystemSetting(_ key: String, value: String) { systemSettings[key] = value }
         func setGlobalSetting(_ key: String, value: String) { globalSettings[key] = value }
+
+        func holdConnectAttempts() { holdsConnectAttempts = true }
+        func releaseConnectAttempts(failWith error: Error? = nil) {
+            holdsConnectAttempts = false
+            let waiters = heldConnectContinuations
+            heldConnectContinuations.removeAll()
+            for (_, waiter) in waiters {
+                if let error { waiter.resume(throwing: error) }
+                else { waiter.resume() }
+            }
+        }
+        func releaseConnectAttempt(_ attempt: Int, failWith error: Error? = nil) {
+            guard let index = heldConnectContinuations.firstIndex(where: { $0.0 == attempt }) else {
+                return
+            }
+            let waiter = heldConnectContinuations.remove(at: index).1
+            if let error { waiter.resume(throwing: error) }
+            else { waiter.resume() }
+        }
 
         func holdFailureEvents() { holdsFailureEvents = true }
 
@@ -67,21 +133,39 @@ final class ConnectionCoordinatorTests: XCTestCase {
         func connect(to endpoint: AgentEndpoint,
                      credentials: AgentCredentials) async throws -> MonitorCapabilities {
             connectCalls.append((endpoint, credentials))
-            if let connectError {
-                state = .failed(connectError.localizedDescription)
-                let failedState = state
-                if holdsFailureEvents {
-                    pendingFailureStates.append(failedState)
-                } else {
-                    for continuation in continuations.values {
-                        continuation.yield(.stateChanged(failedState))
-                    }
+            connectAttempts += 1
+            if holdsConnectAttempts {
+                let attempt = connectAttempts
+                try await withCheckedThrowingContinuation { continuation in
+                    heldConnectContinuations.append((attempt, continuation))
                 }
-                throw connectError
+            }
+            if let remaining = connectFailuresRemaining {
+                if remaining > 0 {
+                    connectFailuresRemaining = remaining - 1
+                    let error = connectError ?? MonitorSessionError.connectionFailed("offline")
+                    return try await failConnect(error)
+                }
+            } else if let connectError {
+                return try await failConnect(connectError)
             }
             state = .connected(endpoint, capabilities)
+            lastFailureDetailValue = nil
             for c in continuations.values { c.yield(.stateChanged(state)) }
             return capabilities
+        }
+
+        private func failConnect(_ error: Error) async throws -> MonitorCapabilities {
+            state = .failed(error.localizedDescription)
+            let failedState = state
+            if holdsFailureEvents {
+                pendingFailureStates.append(failedState)
+            } else {
+                for continuation in continuations.values {
+                    continuation.yield(.stateChanged(failedState))
+                }
+            }
+            throw error
         }
 
         func disconnect() async {
@@ -91,12 +175,28 @@ final class ConnectionCoordinatorTests: XCTestCase {
         }
 
         /// 模拟已建立会话被网络/设备异常打断。
-        func simulateFailure(_ message: String) {
+        func simulateFailure(_ message: String, detail: DiagnosticErrorDetail? = nil) {
+            lastFailureDetailValue = detail
             state = .failed(message)
             for c in continuations.values { c.yield(.stateChanged(state)) }
         }
 
+        func lastFailureDetail() async -> DiagnosticErrorDetail? {
+            if let lastFailureDetailValue { return lastFailureDetailValue }
+            if let sessionError = connectError as? MonitorSessionError {
+                return sessionError.diagnosticDetail
+            }
+            if let clientError = connectError as? AgentClientError {
+                return clientError.diagnosticDetail
+            }
+            return nil
+        }
+
         func ping() async throws -> TimeInterval { 0.005 }
+        func ping(timeout: TimeInterval) async throws -> TimeInterval {
+            if let pingError { throw pingError }
+            return 0.005
+        }
         func fetchState() async throws -> MonitorDeviceState { MonitorDeviceState() }
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState { MonitorDeviceState() }
         func setMuted(_ muted: Bool) async throws -> MonitorDeviceState { MonitorDeviceState() }
@@ -112,6 +212,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         }
         func getSetting(_ key: String, namespace: String) async throws -> String {
             getSettingCalls.append((key, namespace))
+            if let error = getSettingErrors[key] { throw error }
             guard capabilities.systemSettings || namespace != "system" else {
                 throw MonitorSessionError.unsupportedCapability("setting.get ns=\(namespace)")
             }
@@ -1046,35 +1147,53 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coord.isConnected)
     }
 
-    func testBackoffReconnectStopsAfterConfiguredAttempts() async throws {
+    func testCappedBackoffKeepsRetryingAfterConfiguredSequence() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let delays = DurationRecorder()
+        let events = DiagnosticEventRecorder()
         let coord = ConnectionCoordinator(
             session: session,
             credentialsStore: credsStore,
             defaults: defaults,
             edidReader: { .unavailable },
             networkMonitorEnabled: false,
-            reconnectBackoff: [.milliseconds(10)])
+            reconnectBackoff: [.milliseconds(5), .milliseconds(10)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { delay in
+                delays.append(delay)
+                await Task.yield()
+            })
 
+        coord.onDiagnosticEvent = { events.append($0) }
         await coord.start()
         await coord.restoreSavedMonitor()
         XCTAssertTrue(coord.isConnected)
 
         await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        await session.setConnectFailures(4)
         await session.simulateFailure("网络中断")
 
-        // 首次自动重连会失败；达到上限后不再继续尝试。
-        let retried = await waitUntil { (await session.connectCalls.count) == 2 }
-        XCTAssertTrue(retried)
-        try? await Task.sleep(for: .milliseconds(100))
-        let calls = await session.connectCalls
-        XCTAssertEqual(calls.count, 2, "退避重连次数达到上限后不应继续连接")
-        XCTAssertFalse(coord.isConnected)
+        // 第 5 次尝试成功：延迟序列 5/10/10/10/10，证明达到序列末尾后仍继续封顶重试。
+        let reconnected = await waitUntil {
+            let calls = await session.connectCalls.count
+            return coord.isConnected && calls == 6
+        }
+        XCTAssertTrue(reconnected, "封顶退避必须持续重试直到恢复")
+        let ms = delays.values.map(Self.durationMilliseconds)
+        XCTAssertEqual(Array(ms.prefix(5)), [5, 10, 10, 10, 10])
+        XCTAssertTrue(events.values.contains { event in
+            if case .cappedBackoff(let host, _, let delayMs) = event {
+                return host == "192.0.2.20" && delayMs == 10
+            }
+            return false
+        }, "进入封顶慢重试应发出诊断事件：\(events.values)")
     }
 
     func testNetworkRestoreFailureContinuesBackoffReconnect() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let delays = DurationRecorder()
         await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        await session.setConnectFailures(3)
         let coord = ConnectionCoordinator(
             session: session,
             credentialsStore: credsStore,
@@ -1082,23 +1201,29 @@ final class ConnectionCoordinatorTests: XCTestCase {
             edidReader: { .unavailable },
             networkMonitorEnabled: false,
             networkReconnectDebounce: .zero,
-            reconnectBackoff: [.milliseconds(10), .milliseconds(20)])
+            reconnectBackoff: [.milliseconds(10), .milliseconds(20)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { delay in
+                delays.append(delay)
+                await Task.yield()
+            })
 
         await coord.start()
         coord.handleNetworkPathUpdate(isSatisfied: true)
 
-        // 网络恢复触发首次尝试失败后，应继续走 10ms/20ms 退避，而不是停在一次。
-        let retried = await waitUntil { (await session.connectCalls.count) == 3 }
-        XCTAssertTrue(retried, "网络触发的恢复失败后应继续退避重连")
-        try? await Task.sleep(for: .milliseconds(80))
+        // 网络触发首次尝试 + 3 次失败后继续走 10/20/20 退避，第 4 次尝试成功。
+        let connected = await waitUntil { coord.isConnected }
+        XCTAssertTrue(connected, "网络触发的恢复失败后应持续退避重连")
         let calls = await session.connectCalls
-        XCTAssertEqual(calls.count, 3)
-        XCTAssertFalse(coord.isConnected)
+        XCTAssertEqual(calls.count, 4)
+        // networkReconnectDebounce 为 0，随后 3 次失败连接分别按 10/20/20 退避。
+        XCTAssertEqual(delays.values.map(Self.durationMilliseconds), [0, 10, 20, 20])
     }
 
     func testNetworkRestoreFailureContinuesBackoffWhenFailureEventArrivesLate() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
         await session.setConnectError(MonitorSessionError.connectionFailed("still offline"))
+        await session.setConnectFailures(2)
         await session.holdFailureEvents()
         let coord = ConnectionCoordinator(
             session: session,
@@ -1107,21 +1232,22 @@ final class ConnectionCoordinatorTests: XCTestCase {
             edidReader: { .unavailable },
             networkMonitorEnabled: false,
             networkReconnectDebounce: .zero,
-            reconnectBackoff: [.milliseconds(10), .milliseconds(20)])
+            reconnectBackoff: [.milliseconds(10), .milliseconds(20)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { _ in await Task.yield() })
 
         await coord.start()
         coord.handleNetworkPathUpdate(isSatisfied: true)
 
-        let attempted = await waitUntil { (await session.connectCalls.count) == 1 }
+        let attempted = await waitUntil { (await session.connectCalls.count) >= 2 }
         XCTAssertTrue(attempted)
         let settled = await waitUntil { !coord.isSetupInProgress }
         XCTAssertTrue(settled)
         // 模拟 CI 上更常见的顺序：会话失败事件晚于 restore 返回。
         await session.releasePendingFailureEvents()
 
-        let retried = await waitUntil { (await session.connectCalls.count) == 3 }
+        let retried = await waitUntil { (await session.connectCalls.count) >= 3 }
         XCTAssertTrue(retried, "失败事件晚于 restore 返回时仍应继续退避重连")
-        XCTAssertFalse(coord.isConnected)
     }
 
     func testUninstallFailureSchedulesReconnectAfterAgentRestart() async throws {
@@ -1342,6 +1468,490 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coord.savedMonitor?.profile?.modelID, MonitorModelRegistry.gPro27U2026.id)
         XCTAssertEqual(coord.savedMonitor?.saleModelName, "G Pro 27U 2026")
         XCTAssertEqual(coord.activeMonitorModel, MonitorModelRegistry.gPro27U2026)
+    }
+
+    // MARK: - 非可重试错误与封顶退避
+
+    func testNonRetryableConnectionFailuresStopAutomaticReconnect() async throws {
+        for category in [DiagnosticErrorDetail.Category.authFailed,
+                         .serverUnpaired, .identityChanged] {
+            let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+            let logs = ConnectionCallRecorder()
+            let coord = ConnectionCoordinator(
+                session: session,
+                credentialsStore: credsStore,
+                defaults: defaults,
+                edidReader: { .unavailable },
+                networkMonitorEnabled: false,
+                networkReconnectDebounce: .zero,
+                reconnectBackoff: [.milliseconds(5)],
+                reconnectJitter: { $0 },
+                reconnectSleeper: { _ in await Task.yield() })
+            coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+            let detail = DiagnosticErrorDetail(
+                category: category, stage: .auth, retryable: false)
+            let error = MonitorSessionError.connectionFailure("不可重试错误", detail)
+            await session.setConnectError(error)
+
+            await coord.start()
+            coord.handleNetworkPathUpdate(isSatisfied: true)
+
+            let attempted = await waitUntil { (await session.connectCalls.count) == 1 }
+            XCTAssertTrue(attempted, "首次自动重连应被允许尝试：\(category)")
+            try await Task.sleep(for: .milliseconds(60))
+            let calls = await session.connectCalls
+            XCTAssertEqual(calls.count, 1, "不可重试错误必须立即停止自动重连：\(category)")
+            XCTAssertFalse(coord.isConnected)
+            XCTAssertTrue(logs.values.contains { $0.contains("停止自动重连") || $0.contains("不可重试") },
+                          "停止自动重连应留下明确日志：\(logs.values)")
+        }
+    }
+
+    func testNonRetryableUnexpectedDisconnectStopsAutomaticReconnect() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(5)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { _ in await Task.yield() })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        let detail = DiagnosticErrorDetail(
+            category: .identityChanged, stage: .hello, retryable: false)
+        await session.simulateFailure("显示器身份发生变化，请重新配对", detail: detail)
+        try await Task.sleep(for: .milliseconds(60))
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 1, "身份变化后不得循环重试")
+    }
+
+    func testNetworkSatisfiedDuringCancelledInFlightReconnectSchedulesFreshAttempt() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero,
+            reconnectBackoff: [.milliseconds(1)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { _ in await Task.yield() })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        await session.setConnectError(MonitorSessionError.connectionFailed("offline"))
+        await session.holdConnectAttempts()
+        await session.simulateFailure("网络中断")
+        let firstRetryStarted = await waitUntil { (await session.connectCalls.count) == 2 }
+        XCTAssertTrue(firstRetryStarted, "自动重连应进入在途连接")
+
+        coord.handleNetworkPathUpdate(isSatisfied: false)
+        coord.handleNetworkPathUpdate(isSatisfied: true)
+        await session.setConnectError(nil)
+        await session.releaseConnectAttempts(failWith: MonitorSessionError.connectionFailed("offline"))
+
+        let recovered = await waitUntil {
+            let calls = await session.connectCalls.count
+            return coord.isConnected && calls >= 3
+        }
+        XCTAssertTrue(recovered, "网络恢复后应补排新一轮重连，不得永久卡死")
+    }
+
+    func testStaleSetupFailureDoesNotClobberNewWorkflowAfterGenerationChange() async throws {
+        let defaults = makeDefaults()
+        let credsStore = InMemoryCredentialsStore()
+        let session = StubSession()
+        let credentials = try makeCredentials(deviceByte: 0x71)
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            provisionHandler: { _, package, _ in .success(package) },
+            pairingHandler: { _, _ in .success(credentials) },
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false)
+        await session.holdConnectAttempts()
+
+        let setupA = Task {
+            await coord.setupMonitor(MonitorCandidate(
+                host: "192.0.2.71", model: "MiTV-MFFU1",
+                manufacturer: "Xiaomi", serial: nil))
+        }
+        let aAwaiting = await waitUntil { (await session.connectCalls.count) == 1 }
+        XCTAssertTrue(aAwaiting)
+
+        let setupB = Task {
+            await coord.setupMonitor(MonitorCandidate(
+                host: "192.0.2.72", model: "MiTV-MFFU1",
+                manufacturer: "Xiaomi", serial: nil))
+        }
+        let bAwaiting = await waitUntil { (await session.connectCalls.count) == 2 }
+        XCTAssertTrue(bAwaiting)
+        await session.releaseConnectAttempt(2, failWith: nil)
+        await setupB.value
+
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertEqual(coord.savedMonitor?.host, "192.0.2.72")
+        XCTAssertNotNil(try credsStore.load(deviceId: credentials.deviceId))
+
+        let staleDetail = DiagnosticErrorDetail(
+            category: .other, stage: .tcpConnect, retryable: false)
+        await session.setLastFailureDetail(staleDetail)
+        await session.releaseConnectAttempt(
+            1, failWith: MonitorSessionError.connectionFailure("A 失败", staleDetail))
+        await setupA.value
+
+        XCTAssertTrue(coord.isConnected, "旧 setup 失败不得拆掉新工作流连接")
+        XCTAssertEqual(coord.savedMonitor?.host, "192.0.2.72")
+        XCTAssertNil(coord.setupError, "旧 setup 失败不得覆盖新工作流错误状态")
+        XCTAssertNil(coord.lastFailureDetail, "旧 setup 失败不得覆盖新工作流最近错误")
+        XCTAssertNotNil(try credsStore.load(deviceId: credentials.deviceId),
+                        "旧 setup 失败不得删除新工作流凭据")
+    }
+
+    // MARK: - 唤醒活性与时间线
+
+    func testWakeWhileConnectedWithPingSuccessKeepsSessionAndRecordsTimeline() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_000)
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            now: { fixedNow })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        XCTAssertEqual(coord.lastConnectedAt, fixedNow)
+
+        coord.handleSystemSleep()
+        XCTAssertEqual(coord.lastSleepAt, fixedNow)
+        await coord.handleSystemWake()
+        XCTAssertEqual(coord.lastWakeAt, fixedNow)
+        XCTAssertTrue(coord.isConnected)
+        let calls = await session.connectCalls
+        XCTAssertEqual(calls.count, 1)
+        let disconnects = await session.disconnectCount
+        XCTAssertEqual(disconnects, 0)
+    }
+
+    func testWakeWhileConnectedWithPingFailureDisconnectsAndReconnects() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let events = DiagnosticEventRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(1)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { _ in await Task.yield() })
+        coord.onDiagnosticEvent = { events.append($0) }
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        let logs = ConnectionCallRecorder()
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+        await session.setPingError(MonitorSessionError.commandFailed("ping timeout"))
+        await coord.handleSystemWake()
+
+        let reconnected = await waitUntil {
+            let calls = await session.connectCalls.count
+            return coord.isConnected && calls >= 2
+        }
+        XCTAssertTrue(reconnected, "唤醒 ping 失败应拆掉僵死会话并自动重连")
+        let disconnects = await session.disconnectCount
+        XCTAssertGreaterThanOrEqual(disconnects, 1)
+        XCTAssertNotNil(coord.lastDisconnectedAt)
+        XCTAssertTrue(events.values.contains { event in
+            if case .wakeProbeFailed(let host, _) = event {
+                return host == "192.0.2.20"
+            }
+            return false
+        }, "应发出唤醒探测失败事件：\(events.values)")
+        let sleepLine = try XCTUnwrap(logs.values.first {
+            $0.contains("系统唤醒后 ping 活性验证失败")
+        })
+        XCTAssertEqual(sleepLine.components(separatedBy: "elapsedMs=").count - 1, 1, sleepLine)
+    }
+
+    func testWakeWhileDisconnectedResetsBackoffAndReconnectsImmediately() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let delays = DurationRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.seconds(30)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { delay in
+                delays.append(delay)
+                await Task.yield()
+            })
+
+        await coord.start()
+        XCTAssertFalse(coord.isConnected)
+        await coord.handleSystemWake()
+
+        let connected = await waitUntil { coord.isConnected }
+        XCTAssertTrue(connected)
+        XCTAssertEqual(delays.values.first.map(Self.durationMilliseconds), 0,
+                       "唤醒后断开态应立即重连，而不是等待退避延迟")
+        XCTAssertNotNil(coord.lastWakeAt)
+    }
+
+    func testWakeDuringInFlightReconnectSchedulesImmediateRetryAfterFailure() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let delays = DurationRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            networkReconnectDebounce: .zero,
+            reconnectBackoff: [.seconds(30)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { delay in
+                delays.append(delay)
+                await Task.yield()
+            })
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+
+        await session.holdConnectAttempts()
+        await session.simulateFailure("网络中断")
+        let firstRetry = await waitUntil { (await session.connectCalls.count) == 2 }
+        XCTAssertTrue(firstRetry, "自动重连应进入在途连接")
+
+        await coord.handleSystemWake()
+        await session.releaseConnectAttempt(
+            2, failWith: MonitorSessionError.connectionFailed("offline"))
+        let secondRetry = await waitUntil { (await session.connectCalls.count) == 3 }
+        XCTAssertTrue(secondRetry, "在途重连失败后应立即补排新重连")
+        XCTAssertEqual(delays.values.count, 2)
+        XCTAssertEqual(delays.values.last.map(Self.durationMilliseconds), 0,
+                       "唤醒补排不得等待常规退避延迟")
+
+        await session.releaseConnectAttempt(3, failWith: nil)
+        let recovered = await waitUntil { coord.isConnected }
+        XCTAssertTrue(recovered)
+    }
+
+    // MARK: - 关键 try? 修复与诊断事件
+
+    func testUninstallWhenAdbEnabledReadFailsLogsWarningAndUsesConservativePath() async throws {
+        let (saved, credentials, defaults, credsStore, session) = try makeSavedSetup()
+        let logs = ConnectionCallRecorder()
+        let restoreCalls = ConnectionCallRecorder()
+        await session.failGetSetting("adb_enabled", error: MonitorSessionError.commandFailed("read failed"))
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            uninstallHandler: { _, _ in .success(()) },
+            edidReader: { .unavailable },
+            upgradeConnectHandler: { _ in
+                AdbConnectRetryResult(connected: true, attempts: 1, lastState: "device")
+            },
+            restoreAdbDisabledHandler: { host in
+                restoreCalls.append(host)
+                return true
+            },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        await coord.uninstallAgent()
+
+        XCTAssertTrue(logs.values.contains { $0.contains("WARN") && $0.contains("adb_enabled") },
+                      "读取失败必须记录 WARN：\(logs.values)")
+        let setCalls = await session.setSettingCalls.filter { $0.0 == "adb_enabled" }
+        XCTAssertEqual(setCalls.map { "\($0.1)@\($0.2)" }, ["1@global"],
+                       "状态未知时保守走临时开启 + 补偿恢复路径")
+        XCTAssertEqual(restoreCalls.values, [saved.host])
+        XCTAssertEqual(coord.agentUninstallState, .succeeded)
+        XCTAssertFalse(PendingAdbRestoreStore(defaults: defaults)
+            .hasPending(deviceId: credentials.deviceId, host: saved.host))
+    }
+
+    func testRestoreFailureLogContainsElapsedMsOnlyOnce() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let detail = DiagnosticErrorDetail(
+            category: .connectTimeout, stage: .tcpConnect, elapsedMs: 5002, retryable: true)
+        await session.setConnectError(
+            MonitorSessionError.connectionFailure("连接显示器超时", detail))
+        let logs = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+        await coord.start()
+        _ = await coord.restoreSavedMonitor()
+
+        let line = try XCTUnwrap(logs.values.first { $0.contains("重连显示器失败") })
+        XCTAssertEqual(line.components(separatedBy: "elapsedMs=").count - 1, 1, line)
+        XCTAssertTrue(line.contains("elapsedMs=5002"), line)
+    }
+
+    func testUnexpectedDisconnectLogContainsElapsedMsOnlyOnce() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false)
+        let logs = ConnectionCallRecorder()
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+        await coord.start()
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        let detail = DiagnosticErrorDetail(
+            category: .identityChanged, stage: .idle, elapsedMs: 4321, retryable: false)
+        await session.simulateFailure("显示器身份发生变化，请重新配对", detail: detail)
+
+        let logged = await waitUntil {
+            logs.values.contains { $0.contains("会话意外断开") }
+        }
+        XCTAssertTrue(logged)
+        let line = try XCTUnwrap(logs.values.first { $0.contains("会话意外断开") })
+        XCTAssertEqual(line.components(separatedBy: "elapsedMs=").count - 1, 1, line)
+        XCTAssertTrue(line.contains("elapsedMs=4321"), line)
+    }
+
+    func testConnectionFailureAndUnexpectedDisconnectEmitDiagnosticEvents() async throws {
+        let (_, _, defaults, credsStore, session) = try makeSavedSetup()
+        let events = DiagnosticEventRecorder()
+        let coord = ConnectionCoordinator(
+            session: session,
+            credentialsStore: credsStore,
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false,
+            reconnectBackoff: [.milliseconds(1)],
+            reconnectJitter: { $0 },
+            reconnectSleeper: { _ in await Task.yield() })
+        coord.onDiagnosticEvent = { events.append($0) }
+
+        await coord.start()
+        let detail = DiagnosticErrorDetail(category: .refused, stage: .tcpConnect, posixCode: 61)
+        await session.setConnectError(MonitorSessionError.connectionFailure("显示器拒绝连接", detail))
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(events.values.contains { event in
+            if case .connectionFailed(let host, _, let seen) = event {
+                return host == "192.0.2.20" && seen?.posixCode == 61
+            }
+            return false
+        })
+
+        await session.setConnectError(nil)
+        await coord.restoreSavedMonitor()
+        XCTAssertTrue(coord.isConnected)
+        let lossDetail = DiagnosticErrorDetail(category: .connectionClosed, stage: .idle)
+        await session.simulateFailure("连接已断开", detail: lossDetail)
+        let emitted = await waitUntil {
+            events.values.contains { event in
+                if case .unexpectedDisconnect(let host, let seen) = event {
+                    return host == "192.0.2.20" && seen?.category == .connectionClosed
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(emitted, "意外断连应发出诊断事件：\(events.values)")
+    }
+
+    // MARK: - 启动日志、损坏配置与 SavedMonitor 兼容
+
+    func testInitialAttachmentIsLoggedAfterOnLogBinding() async throws {
+        let coord = ConnectionCoordinator(
+            session: StubSession(),
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: makeDefaults(),
+            edidReader: { self.makeXMI3009Result() },
+            networkMonitorEnabled: false)
+        let logs = ConnectionCallRecorder()
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+        XCTAssertTrue(coord.isMonitorAttachedToMac, "初始化即应读取挂载状态")
+        await coord.start()
+
+        XCTAssertTrue(logs.values.contains { $0.contains("INFO") && $0.contains("显示器已挂载到本机") },
+                      "onLog 绑定后必须补发启动挂载日志：\(logs.values)")
+    }
+
+    func testCorruptSavedMonitorLogsWarning() async {
+        let defaults = makeDefaults()
+        defaults.set(Data("not-json".utf8), forKey: AppPreferenceKey.savedMonitor)
+        let logs = ConnectionCallRecorder()
+        let coord = ConnectionCoordinator(
+            session: StubSession(),
+            credentialsStore: InMemoryCredentialsStore(),
+            defaults: defaults,
+            edidReader: { .unavailable },
+            networkMonitorEnabled: false)
+        coord.onLog = { level, message in logs.append("\(level.rawValue):\(message)") }
+
+        XCTAssertNil(coord.savedMonitor)
+        await coord.start()
+        XCTAssertTrue(logs.values.contains { $0.contains("WARN") && $0.contains("读取已保存显示器配置失败") },
+                      "损坏的 SavedMonitor 必须记录 WARN：\(logs.values)")
+    }
+
+    func testSavedMonitorDecodesLegacyJSONAndRoundTripsNewOptionalFields() throws {
+        let legacyJSON = """
+        {
+          "host": "192.0.2.20",
+          "port": 39876,
+          "deviceId": "\(String(repeating: "ab", count: 16))",
+          "model": "MiTV-MFFU1",
+          "adbSerial": null,
+          "packageName": "com.silencelee.agent"
+        }
+        """
+        let decoded = try JSONDecoder().decode(SavedMonitor.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decoded.macAddress)
+        XCTAssertNil(decoded.lastConnectedAt)
+
+        var modern = decoded
+        modern.macAddress = "aa:bb:cc:dd:ee:ff"
+        modern.lastConnectedAt = Date(timeIntervalSince1970: 1_234)
+        let roundTrip = try JSONDecoder().decode(SavedMonitor.self, from: JSONEncoder().encode(modern))
+        XCTAssertEqual(roundTrip, modern)
+        XCTAssertEqual(roundTrip.macAddress, "aa:bb:cc:dd:ee:ff")
+        XCTAssertEqual(roundTrip.lastConnectedAt, Date(timeIntervalSince1970: 1_234))
+    }
+
+    private static func durationMilliseconds(_ duration: Duration) -> Int {
+        let components = duration.components
+        return Int(components.seconds * 1_000) + Int(components.attoseconds / 1_000_000_000_000_000)
     }
 
     func testAutoMatchKeywordsAndInclusionRules() {

@@ -273,6 +273,40 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: export, encoding: .utf8).contains("[INFO] [App] 应用退出"))
     }
 
+    func testRestoreLastConfirmedStateFailureLogsWarning() async throws {
+        let suite = "AppStateTests.RestoreWarn.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "127.0.0.1", port: 39876, deviceId: "dev-1",
+            model: "G Pro 27U 2026", adbSerial: nil,
+            packageName: "com.silencelee.agent"
+        ), to: defaults)
+        DeviceControlStateStore(defaults: defaults).save(
+            SavedDeviceControlState(backlight: 72, volume: 35, muted: true), for: "dev-1")
+
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(MonitorDeviceState(volume: 20, muted: false, backlight: 30))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logger = AppLogger(directory: dir)
+        let state = AppState(session: session, defaults: defaults,
+                             isMonitorAttached: { true }, logger: logger)
+        await eventually { state.isConnected }
+        state.connection.onConnected?()
+        let generation = state.connectionGeneration
+
+        await session.setFailWrites(true)
+        await state.restoreLastConfirmedStateIfNeeded(for: generation)
+
+        let export = dir.appendingPathComponent("export.txt")
+        try logger.exportLog(to: export)
+        let log = try String(contentsOf: export, encoding: .utf8)
+        XCTAssertTrue(log.contains("恢复上次背光失败") || log.contains("恢复上次音量失败"),
+                      "自动恢复失败必须记录 WARN：\(log)")
+    }
+
     func testFailedOptimisticLightChangesDoNotReplaceLastSuccessfulMode() async {
         for useUI in [false, true] {
             let session = RecordingMonitorSession()

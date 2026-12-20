@@ -292,14 +292,18 @@ final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.logger.log(.info, module: "App", "系统唤醒，刷新活跃页面")
+                await self.connection.handleSystemWake()
                 self.connection.refreshAttachmentState()
                 self.refreshSystemHDRState()
                 self.invalidateRefreshes()
                 self.refreshActivePage()
             }
         })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [logger] _ in
-            logger.log(.info, module: "App", "系统即将睡眠")
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.connection.handleSystemSleep()
+                self?.logger.log(.info, module: "App", "系统即将睡眠")
+            }
         })
     }
 
@@ -436,20 +440,35 @@ final class AppState: ObservableObject {
 
         if let targetBacklight = plan.targetBacklight {
             guard isStillCurrent() else { return }
-            try? await pipeline.setBacklight(
-                targetBacklight,
-                rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
-                debounceMs: 0,
-                userInitiated: false
-            )
+            do {
+                try await pipeline.setBacklight(
+                    targetBacklight,
+                    rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
+                    debounceMs: 0,
+                    userInitiated: false
+                )
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次背光失败（目标 \(targetBacklight)）：\(error.localizedDescription)")
+            }
         }
         if let targetVolume = plan.targetVolume {
             guard isStillCurrent() else { return }
-            try? await pipeline.setVolume(targetVolume, debounceMs: 0)
+            do {
+                try await pipeline.setVolume(targetVolume, debounceMs: 0)
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次音量失败（目标 \(targetVolume)）：\(error.localizedDescription)")
+            }
         }
         if let targetMuted = plan.targetMuted {
             guard isStillCurrent() else { return }
-            try? await pipeline.setMuted(targetMuted)
+            do {
+                try await pipeline.setMuted(targetMuted)
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次静音状态失败（目标 \(targetMuted)）：\(error.localizedDescription)")
+            }
         }
         logger.log(.info, module: "Connection",
                    "连接恢复上次状态：背光=\(plan.targetBacklight.map(String.init) ?? "跳过") 音量=\(plan.targetVolume.map(String.init) ?? "跳过") 静音=\(plan.targetMuted.map(String.init) ?? "跳过")")
@@ -562,6 +581,10 @@ final class AppState: ObservableObject {
     }
 
     var savedMonitor: SavedMonitor? { connection.savedMonitor }
+    var lastSleepAt: Date? { connection.lastSleepAt }
+    var lastWakeAt: Date? { connection.lastWakeAt }
+    var lastConnectedAt: Date? { connection.lastConnectedAt }
+    var lastDisconnectedAt: Date? { connection.lastDisconnectedAt }
     var monitorCandidates: [MonitorCandidate] { connection.candidates }
     var isDiscoveringMonitor: Bool { connection.isDiscovering }
     var isMonitorSetupInProgress: Bool { connection.isSetupInProgress }
