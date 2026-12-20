@@ -4,6 +4,7 @@ import Foundation
 actor MonitorSession: MonitorSessionProtocol {
     private let onLog: (LogLevel, String) -> Void
     private let factory: AgentClientSessionFactory
+    private let consecutiveTimeoutThreshold: Int
     private let ioQueue = DispatchQueue(label: "com.silencelee.gprocopilot.agentsession",
                                         qos: .userInitiated)
 
@@ -12,14 +13,21 @@ actor MonitorSession: MonitorSessionProtocol {
     private var generation: UInt64 = 0
     private var _state: MonitorSessionState = .disconnected
     private var continuations: [UUID: AsyncStream<MonitorSessionEvent>.Continuation] = [:]
+    private var consecutiveTimeoutCount = 0
+    private var _lastFailureDetail: DiagnosticErrorDetail?
+    private var connectionStartedAt: Date?
 
-    init(factory: AgentClientSessionFactory = LiveAgentClientSessionFactory(),
-         onLog: @escaping (LogLevel, String) -> Void = { AppLogger.shared.log($0, module: "Session", $1) }) {
-        self.factory = factory
+    init(factory: AgentClientSessionFactory? = nil,
+         onLog: @escaping (LogLevel, String) -> Void = { AppLogger.shared.log($0, module: "Session", $1) },
+         consecutiveTimeoutThreshold: Int = 3) {
         self.onLog = onLog
+        self.factory = factory ?? LiveAgentClientSessionFactory(log: onLog)
+        self.consecutiveTimeoutThreshold = max(1, consecutiveTimeoutThreshold)
     }
 
     var state: MonitorSessionState { _state }
+
+    func lastFailureDetail() async -> DiagnosticErrorDetail? { _lastFailureDetail }
 
     /// 只推送订阅之后的状态变化；初始状态由调用方通过 `state` 读取，
     /// 避免“连接完成后又收到订阅时刻的旧 disconnected”这类竞态。
@@ -59,7 +67,11 @@ actor MonitorSession: MonitorSessionProtocol {
         generation &+= 1
         let myGen = generation
         currentEndpoint = endpoint
+        consecutiveTimeoutCount = 0
+        _lastFailureDetail = nil
+        connectionStartedAt = Date()
         setState(.connecting(endpoint))
+        let startedAt = Date()
 
         // 客户端内部以锁保护状态，允许 IO/读循环与 close 并发；会话代次仍由本 actor 管理。
         nonisolated(unsafe) let session = factory.makeSession(for: endpoint, credentials: credentials)
@@ -76,11 +88,17 @@ actor MonitorSession: MonitorSessionProtocol {
                 try session.connect()
             }
         } catch {
+            let elapsedMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
             if generation == myGen {
                 teardownCurrentSession()
+                let detail = DiagnosticErrorDetail.from(
+                    error: error, stage: .tcpConnect, elapsedMs: elapsedMs)
+                _lastFailureDetail = detail
                 let message = Self.describeError(error)
+                let elapsed = Self.elapsedField(elapsedMs, detail: detail)
+                onLog(.error, "连接失败 host=\(endpoint.canonicalHost):\(endpoint.port)\(elapsed) \(detail.logSummary)：\(message)")
                 setState(.failed(message))
-                throw MonitorSessionError.connectionFailed(message)
+                throw MonitorSessionError.connectionFailure(message, detail)
             }
             throw MonitorSessionError.connectionFailed("连接已被新会话取代")
         }
@@ -90,6 +108,8 @@ actor MonitorSession: MonitorSessionProtocol {
             throw MonitorSessionError.connectionFailed("连接已被取消")
         }
 
+        consecutiveTimeoutCount = 0
+        _lastFailureDetail = nil
         let caps = MonitorCapabilities.parse(from: session.serverCaps)
         setState(.connected(endpoint, caps))
 
@@ -107,6 +127,8 @@ actor MonitorSession: MonitorSessionProtocol {
 
     func disconnect() async {
         generation &+= 1
+        consecutiveTimeoutCount = 0
+        _lastFailureDetail = nil
         teardownCurrentSession()
         setState(.disconnected)
     }
@@ -125,6 +147,7 @@ actor MonitorSession: MonitorSessionProtocol {
 
     private func handleDeviceEvent(_ event: AgentStateEvent, generation eventGen: UInt64) {
         guard generation == eventGen else { return }
+        consecutiveTimeoutCount = 0
         var state = MonitorDeviceState()
         state.volume = event.volume
         state.muted = event.muted
@@ -134,7 +157,14 @@ actor MonitorSession: MonitorSessionProtocol {
 
     private func handleSessionFailure(_ error: AgentClientError, generation eventGen: UInt64) {
         guard generation == eventGen else { return }
-        onLog(.error, "会话意外断开 \(Self.describeError(error))")
+        let host = currentEndpoint?.canonicalHost ?? "unknown"
+        let elapsedMs = connectionStartedAt.map {
+            max(0, Int(Date().timeIntervalSince($0) * 1000))
+        } ?? 0
+        let detail = error.diagnosticDetail
+        _lastFailureDetail = detail
+        let elapsed = Self.elapsedField(elapsedMs, detail: detail)
+        onLog(.error, "会话意外断开 host=\(host)\(elapsed) \(detail.logSummary) \(Self.describeError(error))")
         teardownCurrentSession()
         setState(.failed(Self.describeError(error)))
     }
@@ -142,8 +172,12 @@ actor MonitorSession: MonitorSessionProtocol {
     // MARK: - 强类型命令
 
     func ping() async throws -> TimeInterval {
+        try await ping(timeout: 3.0)
+    }
+
+    func ping(timeout: TimeInterval) async throws -> TimeInterval {
         let start = Date()
-        _ = try await send("ping", params: [:], timeout: 3.0)
+        _ = try await send("ping", params: [:], timeout: timeout)
         return Date().timeIntervalSince(start)
     }
 
@@ -400,25 +434,56 @@ actor MonitorSession: MonitorSessionProtocol {
             throw MonitorSessionError.notConnected
         }
         let myGen = generation
+        let startedAt = Date()
         let result: AgentCommandResult
         do {
             result = try await runOnIO {
                 try session.sendCommand(cmd, params: params, timeout: timeout)
             }
         } catch {
-            if let clientError = error as? AgentClientError, case .requestTimeout = clientError {
-                onLog(.error, "命令 \(cmd) 响应超时")
-            }
-            if generation == myGen, Self.isFatalConnectionError(error) {
-                onLog(.error, "命令 \(cmd) 触发断链 \(Self.describeError(error))")
+            let elapsedMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+            let detail = DiagnosticErrorDetail.from(
+                error: error, stage: .request, command: cmd, elapsedMs: elapsedMs)
+            let clientError = error as? AgentClientError
+            let isCurrentSession = generation == myGen && currentSession === session
+            if isCurrentSession, let clientError, case .requestTimeout = clientError {
+                consecutiveTimeoutCount += 1
+                onLog(.error,
+                      "命令 \(cmd) 响应超时（连续 \(consecutiveTimeoutCount)/\(consecutiveTimeoutThreshold)） \(detail.logSummary)")
+                if consecutiveTimeoutCount >= consecutiveTimeoutThreshold {
+                    let host = currentEndpoint?.canonicalHost ?? "unknown"
+                    let message = "连续 \(consecutiveTimeoutThreshold) 次命令超时，连接已失效"
+                    _lastFailureDetail = detail
+                    onLog(.error,
+                          "命令 \(cmd) 连续超时达到阈值，判定链路僵死 host=\(host) count=\(consecutiveTimeoutCount)/\(consecutiveTimeoutThreshold) \(detail.logSummary)")
+                    teardownCurrentSession()
+                    setState(.failed(message))
+                }
+            } else if isCurrentSession, Self.isFatalConnectionError(error) {
+                _lastFailureDetail = detail
+                let host = currentEndpoint?.canonicalHost ?? "unknown"
+                let connectedMs = connectionStartedAt.map {
+                    max(0, Int(Date().timeIntervalSince($0) * 1000))
+                } ?? 0
+                let elapsed = Self.elapsedField(connectedMs, detail: detail)
+                onLog(.error, "命令 \(cmd) 触发断链 host=\(host)\(elapsed) \(detail.logSummary) \(Self.describeError(error))")
                 teardownCurrentSession()
                 setState(.failed(Self.describeError(error)))
             }
-            throw MonitorSessionError.commandFailed(Self.describeError(error))
+            if let clientError, case .requestRejected = clientError {
+                if isCurrentSession {
+                    // 设备返回了明确拒绝响应，说明链路本身仍然存活。
+                    consecutiveTimeoutCount = 0
+                }
+                throw MonitorSessionError.commandFailed(Self.describeError(error))
+            }
+            throw MonitorSessionError.commandFailure(Self.describeError(error), detail)
         }
         guard generation == myGen, currentSession === session else {
             throw MonitorSessionError.notConnected
         }
+        // 收到正常响应即证明链路畅通，清零连续超时计数。
+        consecutiveTimeoutCount = 0
         // TvService 没能真正执行（transact=false）时，即使 ok=true 也视为失败。
         if Self.boolValue(result.body["transact"]) == false {
             let note = result.body["note"] as? String ?? ""
@@ -485,11 +550,16 @@ actor MonitorSession: MonitorSessionProtocol {
         guard let clientError = error as? AgentClientError else { return false }
         switch clientError {
         case .connectionClosed, .notAuthenticated, .malformedResponse,
-             .transportFailed, .deviceIdentityChanged:
+             .transportFailed, .transportFailure, .deviceIdentityChanged:
             return true
         default:
             return false
         }
+    }
+
+    /// `detail.logSummary` 已包含耗时字段时不再重复输出外层兜底耗时。
+    private static func elapsedField(_ elapsedMs: Int, detail: DiagnosticErrorDetail) -> String {
+        detail.elapsedMs == nil ? " elapsedMs=\(elapsedMs)" : ""
     }
 
     private static func describeError(_ error: Error) -> String {
@@ -497,21 +567,7 @@ actor MonitorSession: MonitorSessionProtocol {
             return sessionError.localizedDescription
         }
         if let clientError = error as? AgentClientError {
-            switch clientError {
-            case .requestTimeout: return "设备响应超时"
-            case .connectTimeout: return "连接显示器超时"
-            case .handshakeTimeout: return "握手认证超时"
-            case .connectionClosed: return "与显示器的连接已断开"
-            case .notAuthenticated: return "显示器尚未完成认证"
-            case .credentialsNotFound, .credentialsCorrupt: return "配对凭据缺失或已损坏"
-            case .authenticationFailed: return "设备身份认证失败"
-            case .serverUnpaired: return "显示器端未完成配对"
-            case .deviceIdentityChanged: return "显示器身份发生变化，请重新配对"
-            case .malformedResponse, .malformedServerHello: return "协议校验失败"
-            case .requestRejected(let message):
-                return message.isEmpty ? "设备端拒绝了请求" : message
-            default: return "连接异常（\(clientError)）"
-            }
+            return clientError.errorDescription ?? "连接异常"
         }
         return error.localizedDescription
     }

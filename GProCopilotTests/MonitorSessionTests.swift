@@ -56,6 +56,22 @@ final class MonitorSessionTests: XCTestCase {
         }
     }
 
+    private final class SequencedMockFactory: AgentClientSessionFactory {
+        private var sessions: [MockAgentClientSession]
+        let created = DispatchSemaphore(value: 0)
+
+        init(_ sessions: [MockAgentClientSession]) {
+            self.sessions = sessions
+        }
+
+        func makeSession(for endpoint: AgentEndpoint,
+                         credentials: AgentCredentials) -> AgentClientSession {
+            let session = sessions.removeFirst()
+            created.signal()
+            return session
+        }
+    }
+
     private func makeEndpoint() throws -> AgentEndpoint {
         try AgentEndpoint(host: "192.0.2.20", port: 39876)
     }
@@ -565,5 +581,256 @@ final class MonitorSessionTests: XCTestCase {
         XCTAssertEqual(state.desktopActive, true)
         let sent = try XCTUnwrap(mock.sentCommands.last { $0.0 == "state" }?.1)
         XCTAssertEqual(sent["desktop"] as? Bool, true)
+    }
+
+    // MARK: - 连续超时断链判定
+
+    func testStaleSessionTimeoutDoesNotPoisonNewSession() async throws {
+        let oldMock = MockAgentClientSession()
+        let newMock = MockAgentClientSession()
+        let oldStarted = DispatchSemaphore(value: 0)
+        let releaseOld = DispatchSemaphore(value: 0)
+        oldMock.commandHandler = { cmd, _ in
+            if cmd == "state" {
+                oldStarted.signal()
+                _ = releaseOld.wait(timeout: .now() + 5.0)
+                throw AgentClientError.requestTimeout
+            }
+            return AgentCommandResult(body: [:])
+        }
+        newMock.commandHandler = { _, _ in throw AgentClientError.requestTimeout }
+
+        let factory = SequencedMockFactory([oldMock, newMock])
+        let session = MonitorSession(factory: factory,
+                                     onLog: { _, _ in },
+                                     consecutiveTimeoutThreshold: 2)
+        let endpoint = try makeEndpoint()
+        _ = try await session.connect(to: endpoint, credentials: Self.credentials)
+        XCTAssertEqual(factory.created.wait(timeout: .now() + 2), .success)
+
+        let oldTask = Task { try await session.fetchState() }
+        XCTAssertEqual(oldStarted.wait(timeout: .now() + 2), .success)
+
+        await session.disconnect()
+        let reconnectTask = Task {
+            try await session.connect(to: endpoint, credentials: Self.credentials)
+        }
+        XCTAssertEqual(factory.created.wait(timeout: .now() + 2), .success)
+
+        releaseOld.signal()
+        do {
+            _ = try await oldTask.value
+            XCTFail("旧会话请求应因超时失败")
+        } catch {}
+        _ = try await reconnectTask.value
+
+        let connected = await session.state
+        XCTAssertTrue(connected.isConnected, "旧会话超时不得拆掉新会话")
+        XCTAssertEqual(newMock.closeCount, 0)
+
+        do {
+            _ = try await session.fetchState()
+            XCTFail("新会话请求应因超时失败")
+        } catch {}
+        let stateAfterNewTimeout = await session.state
+        XCTAssertTrue(stateAfterNewTimeout.isConnected, "旧会话超时不得污染新会话连续超时计数")
+        XCTAssertEqual(newMock.closeCount, 0)
+    }
+
+    func testSingleRequestTimeoutDoesNotFailSession() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { _, _ in throw AgentClientError.requestTimeout }
+        let session = MonitorSession(factory: MockFactory(mock),
+                                     onLog: { _, _ in },
+                                     consecutiveTimeoutThreshold: 3)
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        do {
+            _ = try await session.fetchState()
+            XCTFail("应抛出超时错误")
+        } catch is MonitorSessionError {}
+
+        let state = await session.state
+        XCTAssertTrue(state.isConnected, "单次慢命令不应触发断链")
+        XCTAssertEqual(mock.closeCount, 0)
+    }
+
+    func testConsecutiveTimeoutsResetAfterSuccessfulResponse() async throws {
+        let mock = MockAgentClientSession()
+        let counter = SessionTestCounter()
+        mock.commandHandler = { _, _ in
+            let index = counter.next()
+            // 1 超时 → 2 成功清零 → 3、4 超时（计数到 2）→ 5 成功清零 → 6 超时仍不断链。
+            if index == 1 || index == 3 || index == 4 || index == 6 {
+                throw AgentClientError.requestTimeout
+            }
+            return AgentCommandResult(body: [:])
+        }
+        let session = MonitorSession(factory: MockFactory(mock),
+                                     onLog: { _, _ in },
+                                     consecutiveTimeoutThreshold: 3)
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        for _ in 0..<6 {
+            _ = try? await session.fetchState()
+        }
+        let state = await session.state
+        XCTAssertTrue(state.isConnected, "中间成功响应必须清零连续超时计数")
+        XCTAssertEqual(mock.closeCount, 0)
+    }
+
+    func testConsecutiveTimeoutsReachThresholdAndFailSession() async throws {
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { _, _ in throw AgentClientError.requestTimeout }
+        let logs = SessionLogRecorder()
+        let session = MonitorSession(factory: MockFactory(mock),
+                                     onLog: { level, message in logs.append("\(level.rawValue):\(message)") },
+                                     consecutiveTimeoutThreshold: 3)
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        for _ in 0..<2 {
+            _ = try? await session.fetchState()
+            let state = await session.state
+            XCTAssertTrue(state.isConnected, "未达到阈值不得断链")
+        }
+        _ = try? await session.fetchState()
+
+        let state = await session.state
+        XCTAssertFalse(state.isConnected, "连续 3 次请求超时应判定链路僵死")
+        if case .failed(let message) = state {
+            XCTAssertTrue(message.contains("超时") || message.contains("僵死") || message.contains("失效"),
+                          "失败状态应说明超时原因：\(message)")
+        } else {
+            XCTFail("状态应为 failed：\(state)")
+        }
+        let closed = await waitFor { mock.closeCount >= 1 }
+        XCTAssertTrue(closed, "应主动关闭底层连接")
+        let detail = await session.lastFailureDetail()
+        XCTAssertEqual(detail?.category, .requestTimeout)
+        XCTAssertEqual(detail?.command, "state")
+        XCTAssertTrue(logs.values.contains { $0.contains("state") && $0.contains("3/3") },
+                      "日志应包含命令名与连续次数：\(logs.values)")
+    }
+
+    func testConnectFailureCarriesDiagnosticDetail() async throws {
+        let detail = DiagnosticErrorDetail(
+            category: .noRoute, stage: .tcpConnect, posixCode: 65, retryable: true)
+        let mock = MockAgentClientSession()
+        mock.connectError = AgentClientError.connectTimedOut(detail)
+        let session = MonitorSession(factory: MockFactory(mock), onLog: { _, _ in })
+
+        do {
+            _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+            XCTFail("应抛出连接失败")
+        } catch let error as MonitorSessionError {
+            XCTAssertEqual(error.diagnosticDetail?.category, .noRoute)
+            XCTAssertEqual(error.diagnosticDetail?.posixCode, 65)
+            XCTAssertEqual(error.localizedDescription, "连接显示器超时")
+        } catch {
+            XCTFail("意外错误：\(error)")
+        }
+        let last = await session.lastFailureDetail()
+        XCTAssertEqual(last?.category, .noRoute)
+        XCTAssertEqual(last?.posixCode, 65)
+    }
+
+    func testConnectFailureLogContainsElapsedMsOnlyOnce() async throws {
+        let detail = DiagnosticErrorDetail(
+            category: .connectTimeout, stage: .tcpConnect, elapsedMs: 5002, retryable: true)
+        let mock = MockAgentClientSession()
+        mock.connectError = AgentClientError.connectTimedOut(detail)
+        let logs = SessionLogRecorder()
+        let session = MonitorSession(factory: MockFactory(mock),
+                                     onLog: { level, message in
+                                         logs.append("\(level.rawValue):\(message)")
+                                     })
+
+        do {
+            _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+            XCTFail("应抛出连接失败")
+        } catch is MonitorSessionError {}
+
+        let line = try XCTUnwrap(logs.values.first { $0.contains("连接失败") })
+        XCTAssertEqual(line.components(separatedBy: "elapsedMs=").count - 1, 1, line)
+        XCTAssertTrue(line.contains("elapsedMs=5002"), line)
+    }
+
+    func testSessionFailureLogsElapsedMsOnceWithOrWithoutDetailElapsed() async throws {
+        for detail in [
+            DiagnosticErrorDetail(category: .connectionClosed, stage: .idle,
+                                  elapsedMs: 4321, retryable: true),
+            DiagnosticErrorDetail(category: .connectionClosed, stage: .idle, retryable: true),
+        ] {
+            let mock = MockAgentClientSession()
+            let logs = SessionLogRecorder()
+            let session = MonitorSession(factory: MockFactory(mock),
+                                         onLog: { level, message in
+                                             logs.append("\(level.rawValue):\(message)")
+                                         })
+            _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+            mock.failureHandler?(AgentClientError.transportFailure(detail))
+            let logged = await waitFor {
+                logs.values.contains { $0.contains("会话意外断开") }
+            }
+            XCTAssertTrue(logged)
+            let line = try XCTUnwrap(logs.values.first { $0.contains("会话意外断开") })
+            XCTAssertEqual(line.components(separatedBy: "elapsedMs=").count - 1, 1, line)
+        }
+    }
+
+    func testFatalCommandLogContainsElapsedMsOnlyOnce() async throws {
+        let detail = DiagnosticErrorDetail(
+            category: .connectionClosed, stage: .idle, elapsedMs: 321, retryable: true)
+        let mock = MockAgentClientSession()
+        mock.commandHandler = { _, _ in
+            throw AgentClientError.transportFailure(detail)
+        }
+        let logs = SessionLogRecorder()
+        let session = MonitorSession(factory: MockFactory(mock),
+                                     onLog: { level, message in
+                                         logs.append("\(level.rawValue):\(message)")
+                                     })
+        _ = try await session.connect(to: try makeEndpoint(), credentials: Self.credentials)
+
+        _ = try? await session.fetchState()
+
+        let line = try XCTUnwrap(logs.values.first { $0.contains("触发断链") })
+        XCTAssertEqual(line.components(separatedBy: "elapsedMs=").count - 1, 1, line)
+        XCTAssertTrue(line.contains("elapsedMs=321"), line)
+    }
+
+    private func waitFor(_ condition: @escaping () -> Bool,
+                         timeout: TimeInterval = 1) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
+}
+
+private final class SessionTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+private final class SessionLogRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ entry: String) {
+        lock.lock()
+        entries.append(entry)
+        lock.unlock()
+    }
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
     }
 }

@@ -79,4 +79,18 @@ struct AgentCredentials: Codable, Equatable {
     static func encodeHex(_ data: Data) -> String {
         data.map { String(format: "%02x", $0) }.joined()
     }
+
+    /// 仅保留前 8 位用于日志/错误关联；不足 8 位时完全脱敏。
+    static func maskedDeviceId(_ deviceId: String) -> String {
+        guard deviceId.count >= 8 else { return "<redacted>" }
+        return String(deviceId.prefix(8)) + "…"
+    }
+}
+
+extension AgentCredentials: CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String {
+        "AgentCredentials(deviceId: \(Self.maskedDeviceId(deviceId)), token: <redacted>)"
+    }
+
+    var debugDescription: String { description }
 }

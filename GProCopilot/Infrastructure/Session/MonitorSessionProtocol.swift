@@ -176,8 +176,10 @@ enum MonitorSessionError: Error, LocalizedError, Equatable {
     case notConnected
     case unsupportedCapability(String)
     case commandFailed(String)
+    case commandFailure(String, DiagnosticErrorDetail)
     case invalidResponse
     case connectionFailed(String)
+    case connectionFailure(String, DiagnosticErrorDetail)
 
     var errorDescription: String? {
         switch self {
@@ -187,10 +189,24 @@ enum MonitorSessionError: Error, LocalizedError, Equatable {
             return "设备端 Agent 不支持 \(name)"
         case .commandFailed(let message):
             return message
+        case .commandFailure(let message, _):
+            return message
         case .invalidResponse:
             return "设备端返回了无法解析的响应"
         case .connectionFailed(let message):
             return message
+        case .connectionFailure(let message, _):
+            return message
+        }
+    }
+
+    /// 附加在错误上的结构化诊断详情；旧路径构造的纯文案错误为 nil。
+    var diagnosticDetail: DiagnosticErrorDetail? {
+        switch self {
+        case .commandFailure(_, let detail), .connectionFailure(_, let detail):
+            return detail
+        default:
+            return nil
         }
     }
 }
@@ -205,7 +221,11 @@ protocol MonitorSessionProtocol: Sendable {
                  credentials: AgentCredentials) async throws -> MonitorCapabilities
     func disconnect() async
 
+    /// 最近一次连接/会话失败的诊断详情；未被结构化错误覆盖的替身返回 nil。
+    func lastFailureDetail() async -> DiagnosticErrorDetail?
+
     func ping() async throws -> TimeInterval
+    func ping(timeout: TimeInterval) async throws -> TimeInterval
     func fetchState() async throws -> MonitorDeviceState
     func fetchState(includeDesktop: Bool) async throws -> MonitorDeviceState
     func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState
@@ -235,6 +255,12 @@ protocol MonitorSessionProtocol: Sendable {
 }
 
 extension MonitorSessionProtocol {
+    func lastFailureDetail() async -> DiagnosticErrorDetail? { nil }
+
+    func ping(timeout: TimeInterval) async throws -> TimeInterval {
+        try await ping()
+    }
+
     func fetchState(includeDesktop: Bool) async throws -> MonitorDeviceState {
         try await fetchState()
     }

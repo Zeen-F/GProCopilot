@@ -27,9 +27,14 @@ protocol AgentClientSessionFactory {
 /// 生产工厂：为每个端点 + 凭据创建 `AgentClient`。
 final class LiveAgentClientSessionFactory: AgentClientSessionFactory {
     private let transportFactory: () -> AgentTransport
+    private let log: (LogLevel, String) -> Void
 
-    init(transportFactory: @escaping () -> AgentTransport = { NWAgentTransport() }) {
+    init(transportFactory: @escaping () -> AgentTransport = { NWAgentTransport() },
+         log: @escaping (LogLevel, String) -> Void = {
+             AppLogger.shared.log($0, module: "Protocol", $1)
+         }) {
         self.transportFactory = transportFactory
+        self.log = log
     }
 
     func makeSession(for endpoint: AgentEndpoint,
@@ -37,7 +42,8 @@ final class LiveAgentClientSessionFactory: AgentClientSessionFactory {
         // 凭据已在保存时校验过 hex 形状；极端情况下仍可能失败。
         (try? AgentClient(endpoint: endpoint,
                           credentials: credentials,
-                          transport: transportFactory()))
+                          transport: transportFactory(),
+                          log: log))
             ?? FailingAgentClientSession()
     }
 }
