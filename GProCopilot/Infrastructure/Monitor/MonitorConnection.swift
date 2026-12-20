@@ -45,16 +45,13 @@ struct SavedMonitor: Codable, Equatable {
     /// 无线连接时从显示器 `Settings.System` 的 `dk_sale_name` 读取并清洗后的销售名称。
     /// 旧版本数据缺少该字段时解码为 nil。
     var saleModelName: String?
-    /// 最近一次解析到的显示器 MAC 地址；阶段 A 仅预留字段，旧数据解码为 nil。
-    var macAddress: String?
-    /// 最近一次成功连接时间；阶段 A 仅预留字段，旧数据解码为 nil。
+    /// 最近一次成功连接时间；旧数据缺少该字段时解码为 nil。
     var lastConnectedAt: Date?
 
     init(host: String, port: Int, deviceId: String?, model: String?,
          adbSerial: String?, packageName: String,
          profile: MonitorProfile? = nil,
          saleModelName: String? = nil,
-         macAddress: String? = nil,
          lastConnectedAt: Date? = nil) {
         self.host = host
         self.port = port
@@ -64,13 +61,12 @@ struct SavedMonitor: Codable, Equatable {
         self.packageName = packageName
         self.profile = profile
         self.saleModelName = saleModelName
-        self.macAddress = macAddress
         self.lastConnectedAt = lastConnectedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case host, port, deviceId, model, adbSerial, packageName, profile, saleModelName
-        case macAddress, lastConnectedAt
+        case lastConnectedAt
     }
 
     /// profile / saleModelName / 新增字段缺失、损坏或过时时仅忽略该字段，连接记录仍可使用。
@@ -86,8 +82,6 @@ struct SavedMonitor: Codable, Equatable {
                                                   forKey: .profile)) ?? nil
         saleModelName = (try? container.decodeIfPresent(String.self,
                                                         forKey: .saleModelName)) ?? nil
-        macAddress = (try? container.decodeIfPresent(String.self,
-                                                     forKey: .macAddress)) ?? nil
         lastConnectedAt = (try? container.decodeIfPresent(Date.self,
                                                           forKey: .lastConnectedAt)) ?? nil
     }

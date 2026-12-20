@@ -17,15 +17,6 @@ enum SavedRestoreOutcome: Equatable {
     case aborted
 }
 
-/// 阶段 A 发出的轻量诊断事件（值类型、非阻塞）；阶段 B 由 DiagnosticsCoordinator 消费。
-enum ConnectionDiagnosticEvent: Equatable, Sendable {
-    case connectionFailed(host: String, attempt: Int, detail: DiagnosticErrorDetail?)
-    case unexpectedDisconnect(host: String?, detail: DiagnosticErrorDetail?)
-    case cappedBackoff(host: String, attempts: Int, delayMs: Int)
-    case wakeProbeFailed(host: String?, detail: DiagnosticErrorDetail?)
-    case pathProbeFailed(host: String?, detail: DiagnosticErrorDetail?)
-}
-
 /// 负责显示器的发现、首次 ADB 配置与原生配对、日常无 ADB 重连、设备身份校验、
 /// EDID 机型档案绑定与本机挂载检测。
 @MainActor
@@ -66,13 +57,15 @@ final class ConnectionCoordinator: ObservableObject {
     }
     var onAttachmentChanged: ((Bool) -> Void)?
     var onConnected: (() -> Void)?
-    /// 阶段 B 诊断入口；回调只做轻量投递，不阻塞连接状态机。
-    var onDiagnosticEvent: ((ConnectionDiagnosticEvent) -> Void)?
 
     private(set) var lastSleepAt: Date?
     private(set) var lastWakeAt: Date?
     private(set) var lastConnectedAt: Date?
     private(set) var lastDisconnectedAt: Date?
+    private(set) var lastNetworkPathSatisfied: Bool?
+    private(set) var lastNetworkPathInterfaces: String?
+    /// 最近一次连接/恢复/会话失败采集到的结构化详情，供日志导出头部展示。
+    private(set) var lastFailureDetail: DiagnosticErrorDetail?
 
     private let credentialsStore: AgentCredentialsStore
     private let defaults: UserDefaults
@@ -261,6 +254,8 @@ final class ConnectionCoordinator: ObservableObject {
                 .joined(separator: ",")
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastNetworkPathSatisfied = satisfied
+                self.lastNetworkPathInterfaces = interfaces
                 // 启动时的首个回调只是当前基线；启动恢复已由 AppState 发起。
                 guard self.hasReceivedInitialPath else {
                     self.hasReceivedInitialPath = true
@@ -275,6 +270,8 @@ final class ConnectionCoordinator: ObservableObject {
 
     /// 网络路径变化的内部入口（测试可直接调用）。
     func handleNetworkPathUpdate(isSatisfied: Bool, interfaceSummary: String = "") {
+        lastNetworkPathSatisfied = isSatisfied
+        lastNetworkPathInterfaces = interfaceSummary
         emitLog(.info, "网络路径变化 satisfied=\(isSatisfied) interfaces=[\(interfaceSummary)]")
         guard isSatisfied else {
             pathValidationTask?.cancel()
@@ -322,6 +319,7 @@ final class ConnectionCoordinator: ObservableObject {
     var isConnected: Bool { sessionState.isConnected }
     var capabilities: MonitorCapabilities { sessionState.capabilities }
     var authenticatedEndpoint: AgentEndpoint? { sessionState.endpoint }
+    var currentReconnectAttempt: Int { reconnectAttempt }
 
     /// 当前已验证显示器的稳定身份（用于预设与记忆归属）。
     var currentMonitorIdentity: String? {
@@ -460,6 +458,7 @@ final class ConnectionCoordinator: ObservableObject {
             let detail = DiagnosticErrorDetail.from(
                 error: error, stage: .tcpConnect, elapsedMs: elapsedMs)
             guard workflowGeneration == gen else { return }
+            lastFailureDetail = detail
             if !detail.retryable {
                 nonRetryableFailureDetail = detail
             }
@@ -472,13 +471,13 @@ final class ConnectionCoordinator: ObservableObject {
             setupError = error.localizedDescription
             let elapsed = Self.elapsedField(elapsedMs, detail: detail)
             emitLog(.error, "连接失败 host=\(host) attempt=0\(elapsed) \(detail.logSummary)：\(error.localizedDescription)")
-            onDiagnosticEvent?(.connectionFailed(host: host, attempt: 0, detail: detail))
             return
         }
 
         guard workflowGeneration == gen else { return }
+        let connectedAt = now()
         sessionState = .connected(endpoint, caps)
-        lastConnectedAt = now()
+        lastConnectedAt = connectedAt
 
         // 4. 持久化 SavedMonitor + EDID 档案
         let edidResult = edidReader()
@@ -497,8 +496,7 @@ final class ConnectionCoordinator: ObservableObject {
             packageName: package,
             profile: profile,
             saleModelName: previousSameDevice?.saleModelName,
-            macAddress: previousSameDevice?.macAddress,
-            lastConnectedAt: previousSameDevice?.lastConnectedAt)
+            lastConnectedAt: connectedAt)
         savedMonitor = record
         MonitorConnectionPreferences.save(record, to: defaults)
         candidates = []
@@ -579,6 +577,7 @@ final class ConnectionCoordinator: ObservableObject {
             let detail = DiagnosticErrorDetail.from(
                 error: error, stage: .tcpConnect, elapsedMs: elapsedMs)
             let attempt = isAutomatic ? max(1, reconnectAttempt) : 0
+            lastFailureDetail = detail
             if !detail.retryable {
                 nonRetryableFailureDetail = detail
             }
@@ -593,7 +592,6 @@ final class ConnectionCoordinator: ObservableObject {
                 emitLog(.warn,
                         "不可重试的连接错误，已停止自动重连 host=\(saved.host) \(detail.logSummary)")
             }
-            onDiagnosticEvent?(.connectionFailed(host: saved.host, attempt: attempt, detail: detail))
             return .failed
         }
 
@@ -678,8 +676,16 @@ final class ConnectionCoordinator: ObservableObject {
         }
 
         guard workflowGeneration == gen else { return .aborted }
+        let connectedAt = now()
         sessionState = .connected(endpoint, effectiveCaps)
-        lastConnectedAt = now()
+        lastConnectedAt = connectedAt
+        if var record = savedMonitor,
+           record.host == saved.host, record.port == saved.port,
+           record.deviceId == deviceId {
+            record.lastConnectedAt = connectedAt
+            savedMonitor = record
+            MonitorConnectionPreferences.save(record, to: defaults)
+        }
 
         candidates = []
         setupError = nil
@@ -1002,9 +1008,6 @@ final class ConnectionCoordinator: ObservableObject {
             hasLoggedCappedBackoff = true
             emitLog(.warn,
                     "自动重连进入封顶慢重试 host=\(saved.host) attempts=\(attemptNumber) delayMs=\(delayMs)")
-            onDiagnosticEvent?(.cappedBackoff(host: saved.host,
-                                              attempts: attemptNumber,
-                                              delayMs: delayMs))
         }
         reconnectAttempt += 1
         scheduleReconnect(delay: delay)
@@ -1142,7 +1145,6 @@ final class ConnectionCoordinator: ObservableObject {
                 retryable: true)
             emitLog(.warn,
                     "系统唤醒后 ping 活性验证失败 host=\(host ?? "unknown")\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
-            onDiagnosticEvent?(.wakeProbeFailed(host: host, detail: detail))
             await handleLivenessFailure(detail: detail, reason: "系统唤醒后显示器无响应")
             return
         }
@@ -1163,6 +1165,7 @@ final class ConnectionCoordinator: ObservableObject {
     }
 
     private func handleLivenessFailure(detail: DiagnosticErrorDetail, reason: String) async {
+        lastFailureDetail = detail
         let gen = workflowGeneration
         await session.disconnect()
         guard workflowGeneration == gen else { return }
@@ -1205,7 +1208,6 @@ final class ConnectionCoordinator: ObservableObject {
                 retryable: true)
             self.emitLog(.warn,
                          "网络路径变化后 ping 活性验证失败 host=\(host ?? "unknown")\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
-            self.onDiagnosticEvent?(.pathProbeFailed(host: host, detail: detail))
             await self.handleLivenessFailure(detail: detail, reason: "网络路径变化后显示器无响应")
         }
     }
@@ -1341,8 +1343,8 @@ final class ConnectionCoordinator: ObservableObject {
                     guard self.workflowGeneration == gen,
                           !self.isConnected,
                           !self.isSetupInProgress else { return }
-                    self.onDiagnosticEvent?(.unexpectedDisconnect(host: host, detail: detail))
                     if let detail {
+                        self.lastFailureDetail = detail
                         self.emitLog(.error,
                                      "会话意外断开 host=\(host ?? "unknown") attempt=\(attempt)\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
                     }

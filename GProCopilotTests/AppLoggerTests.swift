@@ -167,6 +167,23 @@ final class AppLoggerTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("runtime.1.log"), encoding: .utf8), legacy)
     }
 
+    func testMergedLogRawReadPreservesInputForSingleRedactionBoundary() throws {
+        let dir = try directory()
+        let token = String(repeating: "ef", count: 32)
+        try Data("legacy token=\(token) /Users/alice/x\n".utf8)
+            .write(to: dir.appendingPathComponent("runtime.log"))
+        let logger = AppLogger(directory: dir)
+
+        let raw = logger.readMergedLog()
+        XCTAssertTrue(raw.contains(token), "导出原始读取不应提前脱敏")
+        XCTAssertTrue(raw.contains("/Users/alice"))
+
+        let redacted = logger.readMergedRedactedLog()
+        XCTAssertFalse(redacted.contains(token))
+        XCTAssertFalse(redacted.contains("/Users/alice"))
+        XCTAssertTrue(redacted.contains("token=<redacted>"))
+    }
+
     func testExportMergesDiskChronologicallyAndRedactsLegacyFiles() throws {
         let dir = try directory()
         let token = String(repeating: "ef", count: 32)

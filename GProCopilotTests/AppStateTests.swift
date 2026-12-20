@@ -965,4 +965,363 @@ final class AppStateTests: XCTestCase {
         XCTAssertNil(state.pictureModeErrorMessage)
     }
 
+    // MARK: - 日志导出反馈生命周期与防竞态
+
+    func testLogExportSuccessAutoDismissesAfterDelay() async throws {
+        let sleeper = ExportDismissSleepController()
+        let (state, successURL, _) = makeLogExportTestState(sleeper: sleeper)
+
+        await state.exportLogReport(to: successURL)
+        XCTAssertFalse(state.isExportingLogReport)
+        XCTAssertEqual(state.lastLogExportURL, successURL)
+        XCTAssertNil(state.logExportError)
+
+        await sleeper.waitForSleep(1)
+        XCTAssertEqual(sleeper.recordedDelays, [8_000_000_000])
+        XCTAssertEqual(state.lastLogExportURL, successURL, "延时未到前成功提示必须保持可见")
+
+        sleeper.resume(1)
+        await eventually {
+            !state.isExportingLogReport
+                && state.lastLogExportURL == nil
+                && state.logExportError == nil
+        }
+    }
+
+    func testLogExportRevealClearDismissesImmediatelyAndOldTimerIsInert() async throws {
+        let sleeper = ExportDismissSleepController()
+        let (state, successURL, _) = makeLogExportTestState(sleeper: sleeper)
+
+        await state.exportLogReport(to: successURL)
+        await sleeper.waitForSleep(1)
+        XCTAssertEqual(state.lastLogExportURL, successURL)
+
+        // 点击“在 Finder 中显示”后立即清理反馈。
+        state.clearLogExportFeedback()
+        XCTAssertNil(state.lastLogExportURL)
+        XCTAssertNil(state.logExportError)
+        XCTAssertFalse(state.isExportingLogReport)
+
+        sleeper.resume(1)
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertNil(state.lastLogExportURL)
+        XCTAssertNil(state.logExportError)
+        XCTAssertFalse(state.isExportingLogReport)
+    }
+
+    func testLogExportFailurePersistsUntilReexportOrClear() async throws {
+        let sleeper = ExportDismissSleepController()
+        let (state, successURL, failureURL) = makeLogExportTestState(sleeper: sleeper)
+
+        await state.exportLogReport(to: failureURL)
+        let error = try XCTUnwrap(state.logExportError)
+        XCTAssertNil(state.lastLogExportURL)
+        XCTAssertFalse(state.isExportingLogReport)
+        XCTAssertEqual(sleeper.callCount, 0, "失败态不得启动自动收起定时器")
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(state.logExportError, error)
+
+        state.clearLogExportFeedback()
+        XCTAssertNil(state.logExportError)
+        XCTAssertNil(state.lastLogExportURL)
+
+        await state.exportLogReport(to: failureURL)
+        XCTAssertNotNil(state.logExportError)
+        await state.exportLogReport(to: successURL)
+        XCTAssertNil(state.logExportError)
+        XCTAssertEqual(state.lastLogExportURL, successURL)
+        await sleeper.waitForSleep(1)
+        sleeper.resume(1)
+        await eventually { state.lastLogExportURL == nil && state.logExportError == nil }
+    }
+
+    func testClearLogExportFeedbackSkipsInFlightExportButClearsCompletedStates() async throws {
+        let successSleeper = ExportDismissSleepController()
+        let (successState, successURL, _) = makeLogExportTestState(sleeper: successSleeper)
+        await successState.exportLogReport(to: successURL)
+        await successSleeper.waitForSleep(1)
+        XCTAssertEqual(successState.lastLogExportURL, successURL)
+        successState.clearLogExportFeedback()
+        XCTAssertNil(successState.lastLogExportURL)
+        XCTAssertNil(successState.logExportError)
+        successSleeper.resume(1)
+
+        let failureSleeper = ExportDismissSleepController()
+        let (failureState, _, failureURL) = makeLogExportTestState(sleeper: failureSleeper)
+        await failureState.exportLogReport(to: failureURL)
+        XCTAssertNotNil(failureState.logExportError)
+        failureState.clearLogExportFeedback()
+        XCTAssertNil(failureState.logExportError)
+        XCTAssertNil(failureState.lastLogExportURL)
+
+        let gate = ExportWriterGate()
+        let sleeper = ExportDismissSleepController()
+        let (state, url, _) = makeLogExportTestState(sleeper: sleeper) { _, _, _ in
+            try await gate.write()
+        }
+        let exportTask = Task { await state.exportLogReport(to: url) }
+        await gate.waitUntilStarted(1)
+        XCTAssertTrue(state.isExportingLogReport)
+        state.clearLogExportFeedback()
+        XCTAssertTrue(state.isExportingLogReport, "导出进行中不得被页面退场清理打断")
+        gate.finish(1)
+        await exportTask.value
+        XCTAssertFalse(state.isExportingLogReport)
+        XCTAssertEqual(state.lastLogExportURL, url)
+        await sleeper.waitForSleep(1)
+        sleeper.resume(1)
+        await eventually { state.lastLogExportURL == nil }
+    }
+
+    func testRepeatedLogExportIgnoresStaleDismissTimer() async throws {
+        for finishSecondBeforeReleasingOldTimer in [false, true] {
+            let sleeper = ExportDismissSleepController()
+            let gate = ExportWriterGate()
+            let (state, firstURL, _) = makeLogExportTestState(sleeper: sleeper) { _, _, _ in
+                try await gate.write()
+            }
+            let secondURL = firstURL.deletingLastPathComponent()
+                .appendingPathComponent("report-2.log")
+
+            let firstTask = Task { await state.exportLogReport(to: firstURL) }
+            await gate.waitUntilStarted(1)
+            gate.finish(1)
+            await firstTask.value
+            XCTAssertEqual(state.lastLogExportURL, firstURL)
+            await sleeper.waitForSleep(1)
+
+            let secondTask = Task { await state.exportLogReport(to: secondURL) }
+            await gate.waitUntilStarted(2)
+            if finishSecondBeforeReleasingOldTimer {
+                gate.finish(2)
+                await secondTask.value
+                XCTAssertEqual(state.lastLogExportURL, secondURL)
+                await sleeper.waitForSleep(2)
+            }
+
+            sleeper.resume(1)
+            for _ in 0..<5 { await Task.yield() }
+
+            if finishSecondBeforeReleasingOldTimer {
+                XCTAssertEqual(state.lastLogExportURL, secondURL,
+                               "旧定时器不得清除第二次导出的成功提示")
+            } else {
+                XCTAssertTrue(state.isExportingLogReport, "旧定时器不得打断第二次导出")
+                XCTAssertNil(state.lastLogExportURL)
+                gate.finish(2)
+                await secondTask.value
+                XCTAssertEqual(state.lastLogExportURL, secondURL)
+                await sleeper.waitForSleep(2)
+            }
+
+            sleeper.resume(2)
+            await eventually {
+                !state.isExportingLogReport
+                    && state.lastLogExportURL == nil
+                    && state.logExportError == nil
+            }
+            XCTAssertNil(state.lastLogExportURL, "只有定时器 B 触发后才收起")
+            XCTAssertEqual(sleeper.recordedDelays, [8_000_000_000, 8_000_000_000])
+        }
+    }
+
+    private func makeLogExportTestState(
+        sleeper: ExportDismissSleepController,
+        delayNanoseconds: UInt64 = 8_000_000_000,
+        writer: @escaping @Sendable (LogExportSnapshot, AppLogger, URL) async throws -> Void = {
+            snapshot, logger, url in
+            try await LogExportBuilder.writeReportInBackground(
+                snapshot: snapshot, logger: logger, to: url)
+        }
+    ) -> (AppState, URL, URL) {
+        let suite = "AppStateTests.LogExportFeedback.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let logger = AppLogger(directory: root.appendingPathComponent("logs", isDirectory: true))
+        let state = AppState(
+            session: RecordingMonitorSession(),
+            defaults: defaults,
+            isMonitorAttached: { true },
+            logger: logger,
+            logExportOptions: LogExportOptions(
+                dismissDelayNanoseconds: delayNanoseconds,
+                dismissSleep: { nanoseconds in
+                    try await sleeper.sleep(nanoseconds)
+                },
+                writer: writer))
+        return (state,
+                root.appendingPathComponent("report.log"),
+                root.appendingPathComponent("missing/report.log"))
+    }
+
+    func testLogExportSnapshotUptimeUsesAppStartTime() throws {
+        let suite = "AppStateTests.LogUptime.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        var current = startedAt
+        let state = AppState(session: RecordingMonitorSession(), defaults: defaults,
+                             isMonitorAttached: { true },
+                             logger: AppLogger(directory: directory),
+                             now: { current })
+        current = startedAt.addingTimeInterval(125)
+
+        let snapshot = state.makeLogExportSnapshot()
+        XCTAssertEqual(snapshot.appStartedAt, startedAt)
+        XCTAssertEqual(snapshot.exportedAt, current)
+        let report = LogExportBuilder.build(snapshot: snapshot, runtimeLog: "")
+        XCTAssertTrue(report.contains("uptime=125s"), report)
+        XCTAssertTrue(report.contains("capabilities=none"), report)
+    }
+
+    func testLogExportSnapshotCapturesStateAndReportMasksIdentifiers() throws {
+        let suite = "AppStateTests.LogExport.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let deviceId = String(repeating: "ab", count: 16)
+        MonitorConnectionPreferences.save(SavedMonitor(
+            host: "192.168.1.42", port: 39876, deviceId: deviceId,
+            model: "G Pro 27U 2026", adbSerial: "abcdef0123456789",
+            packageName: AgentIdentity.package), to: defaults)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let logger = AppLogger(directory: directory)
+        let state = AppState(session: RecordingMonitorSession(), defaults: defaults,
+                             isMonitorAttached: { true }, logger: logger)
+
+        let snapshot = state.makeLogExportSnapshot()
+        XCTAssertEqual(snapshot.runId, logger.runId)
+        XCTAssertEqual(snapshot.connectionStatus, "disconnected")
+        XCTAssertEqual(snapshot.savedMonitorHost, "192.168.1.42")
+        XCTAssertEqual(snapshot.savedDeviceId, deviceId)
+        XCTAssertTrue(snapshot.restoreOnConnect)
+        XCTAssertEqual(snapshot.loggerDroppedWrites, 0)
+
+        let report = LogExportBuilder.build(snapshot: snapshot, runtimeLog: "")
+        XCTAssertTrue(report.contains("=== Environment ==="))
+        XCTAssertTrue(report.contains("deviceId=abababab…"))
+        XCTAssertFalse(report.contains(deviceId))
+        XCTAssertFalse(report.contains(NSHomeDirectory()))
+    }
+
+}
+
+private final class ExportDismissSleepController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextIndex = 0
+    private var continuations: [Int: CheckedContinuation<Void, Error>] = [:]
+    private var recordedDelaysStorage: [UInt64] = []
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    private func beginSleep(_ nanoseconds: UInt64) -> Int {
+        lock.lock()
+        nextIndex += 1
+        let index = nextIndex
+        recordedDelaysStorage.append(nanoseconds)
+        lock.unlock()
+        return index
+    }
+
+    func sleep(_ nanoseconds: UInt64) async throws {
+        let index = beginSleep(nanoseconds)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var ready: [CheckedContinuation<Void, Never>] = []
+            lock.lock()
+            continuations[index] = continuation
+            ready = waiters.filter { $0.0 <= nextIndex }.map { $0.1 }
+            waiters.removeAll { $0.0 <= nextIndex }
+            lock.unlock()
+            ready.forEach { $0.resume() }
+        }
+    }
+
+    func waitForSleep(_ target: Int) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if nextIndex >= target {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiters.append((target, continuation))
+                lock.unlock()
+            }
+        }
+    }
+
+    func resume(_ index: Int) {
+        lock.lock()
+        let continuation = continuations.removeValue(forKey: index)
+        lock.unlock()
+        continuation?.resume(returning: ())
+    }
+
+    var recordedDelays: [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedDelaysStorage
+    }
+
+    var callCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return nextIndex
+    }
+}
+
+private final class ExportWriterGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextIndex = 0
+    private var continuations: [Int: CheckedContinuation<Void, Error>] = [:]
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    private func beginWrite() -> Int {
+        lock.lock()
+        nextIndex += 1
+        let index = nextIndex
+        lock.unlock()
+        return index
+    }
+
+    func write() async throws {
+        let index = beginWrite()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var ready: [CheckedContinuation<Void, Never>] = []
+            lock.lock()
+            continuations[index] = continuation
+            ready = waiters.filter { $0.0 <= nextIndex }.map { $0.1 }
+            waiters.removeAll { $0.0 <= nextIndex }
+            lock.unlock()
+            ready.forEach { $0.resume() }
+        }
+    }
+
+    func waitUntilStarted(_ target: Int) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if nextIndex >= target {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiters.append((target, continuation))
+                lock.unlock()
+            }
+        }
+    }
+
+    func finish(_ index: Int) {
+        lock.lock()
+        let continuation = continuations.removeValue(forKey: index)
+        lock.unlock()
+        continuation?.resume(returning: ())
+    }
 }

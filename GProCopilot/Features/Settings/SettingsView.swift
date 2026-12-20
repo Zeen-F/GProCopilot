@@ -25,12 +25,55 @@ struct SettingsView: View {
                 VStack(spacing: AppSpacing.lg) {
                     appearanceCard
                     KeyboardShortcutsCard()
+                    logCard
                 }
             }
         }
         .onAppear { state.refreshAutostartStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshAutostartStatus()
+        }
+        .onDisappear { state.clearLogExportFeedback() }
+    }
+
+    // MARK: - 运行日志
+
+    private var logCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                SettingsRow(
+                    title: "运行日志",
+                    systemImage: "doc.text"
+                ) {
+                    Button {
+                        state.exportLogReport()
+                    } label: {
+                        HStack(spacing: AppSpacing.xs) {
+                            if state.isExportingLogReport {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(state.isExportingLogReport ? "导出中…" : "导出日志…")
+                        }
+                    }
+                    .appButton(prominent: false)
+                    .disabled(state.isExportingLogReport)
+                    .fixedSize()
+                }
+
+                if let error = state.logExportError {
+                    StatusBanner(title: "导出运行日志失败", message: error, level: .error)
+                } else if let url = state.lastLogExportURL {
+                    StatusBanner(
+                        title: "运行日志已导出",
+                        message: url.lastPathComponent,
+                        level: .success,
+                        secondaryActionTitle: "在 Finder 中显示",
+                        secondaryAction: {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                            state.clearLogExportFeedback()
+                        })
+                }
+            }
         }
     }
 

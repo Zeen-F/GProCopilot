@@ -37,7 +37,9 @@ struct MonitorConnectionCard: View {
                 }
 
                 if let error = state.monitorSetupError {
-                    StatusBanner(title: "连接提示", message: error, level: .warning)
+                    StatusBanner(title: "连接提示", message: error, level: .warning,
+                                 secondaryActionTitle: "导出日志",
+                                 secondaryAction: { state.exportLogReport() })
                 }
 
                 upgradeStatus

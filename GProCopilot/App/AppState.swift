@@ -38,6 +38,11 @@ final class AppState: ObservableObject {
     @Published private(set) var loadingPages: Set<String> = []
     @Published private(set) var activeNativePage: NativePage = .overview
     @Published var menuBarPanelVisible = false
+    @Published var isExportingLogReport = false
+    @Published var lastLogExportURL: URL?
+    @Published var logExportError: String?
+    var dismissExportTask: Task<Void, Never>?
+    var exportFeedbackEpoch: UInt64 = 0
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var sourceSwitchError: String?
     /// 概览/显示页与游戏页分别持有错误，避免跨页文案串台。
@@ -68,7 +73,7 @@ final class AppState: ObservableObject {
     }
 
     let logger: AppLogger
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     private let deviceStateStore: DeviceControlStateStore
     private let hdrController: DisplayHDRController
     private let externalDisplayIDProvider: @MainActor () -> CGDirectDisplayID?
@@ -90,7 +95,9 @@ final class AppState: ObservableObject {
     /// 管线 VRR 事务过渡期：期间的画面模式瞬态不得触发控光绑定。
     private var isVRRTransitionActive = false
     private var lastLoadedAt: [String: Date] = [:]
-    private let now: () -> Date
+    let now: () -> Date
+    let appStartedAt: Date
+    let logExportOptions: LogExportOptions
     private var refreshGeneration: UInt64 = 0
     private var loadingGenerations: [String: UInt64] = [:]
     private var refreshAfterFlight: Set<String> = []
@@ -101,7 +108,7 @@ final class AppState: ObservableObject {
     private var terminateObserver: NSObjectProtocol?
 
     init(session: MonitorSessionProtocol? = nil,
-         provisioner: AdbProvisioner = AdbProvisioner(),
+         provisioner: AdbProvisioner? = nil,
          credentialsStore: AgentCredentialsStore = FileAgentCredentialsStore(),
          defaults: UserDefaults = .standard,
          isMonitorAttached: (() -> Bool)? = nil,
@@ -112,8 +119,11 @@ final class AppState: ObservableObject {
          logger: AppLogger = .shared,
          now: @escaping () -> Date = Date.init,
          loginItemService: LoginItemService? = nil,
-         updateService: AppUpdateService? = nil) {
+         updateService: AppUpdateService? = nil,
+         logExportOptions: LogExportOptions = .default) {
         self.now = now
+        self.appStartedAt = now()
+        self.logExportOptions = logExportOptions
         self.logger = logger
         self.defaults = defaults
         self.loginItemService = loginItemService ?? LoginItemService(defaults: defaults, logger: logger)
@@ -123,7 +133,9 @@ final class AppState: ObservableObject {
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
         self.autoCheckForUpdates = defaults.object(
             forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool ?? true
-        self.provisioner = provisioner
+        self.provisioner = provisioner ?? AdbProvisioner(onLog: { [logger] level, message in
+            logger.log(level, module: "ADB", message)
+        })
         self.attachmentOverride = isMonitorAttached
         self.hdrController = hdrController ?? DisplayHDRController()
         self.hdrRenegotiationDelay = hdrRenegotiationDelay
@@ -135,7 +147,7 @@ final class AppState: ObservableObject {
 
         let conn = ConnectionCoordinator(
             session: activeSession,
-            provisioner: provisioner,
+            provisioner: self.provisioner,
             credentialsStore: credentialsStore,
             defaults: defaults)
         self.connection = conn
@@ -170,7 +182,8 @@ final class AppState: ObservableObject {
         refreshSystemHDRState()
         startPipelines()
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-        logger.log(.info, module: "App", "启动 App \(version) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        logger.log(.info, module: "App",
+                   "启动 App \(version) runId=\(logger.runId) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
     }
 
     deinit {
@@ -179,6 +192,7 @@ final class AppState: ObservableObject {
         hdrToggleTask?.cancel()
         persistStateTask?.cancel()
         confirmedStateTask?.cancel()
+        dismissExportTask?.cancel()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in activationObservers { NotificationCenter.default.removeObserver(observer) }
         if let hdrScreenObserver {
@@ -282,6 +296,7 @@ final class AppState: ObservableObject {
             MainActor.assumeIsolated {
                 self?.logger.log(.info, module: "App", "应用退出")
                 self?.provisioner.shutdown()
+                self?.logger.flush()
             }
         }
     }

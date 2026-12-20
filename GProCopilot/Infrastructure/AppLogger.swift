@@ -152,9 +152,9 @@ final class AppLogger: @unchecked Sendable {
         return result
     }
 
-    /// 先 flush，再按时间正序合并 `runtime.1.log → runtime.log` 并二次脱敏；
-    /// 磁盘不可用或为空时回退内存缓冲。
-    func readMergedRedactedLog() -> String {
+    /// 先 flush，再按时间正序合并 `runtime.1.log → runtime.log`；
+    /// 磁盘不可用或为空时回退内存缓冲。返回未脱敏原文，供导出链路统一在最终出口脱敏。
+    func readMergedLog() -> String {
         flush()
         let merged: String? = performOnWriterQueue { readMergedDiskLog() }
         if let merged, !merged.isEmpty {
@@ -164,7 +164,12 @@ final class AppLogger: @unchecked Sendable {
         let memory = lines
         lock.unlock()
         let joined = memory.joined(separator: "\n")
-        return LogRedactor.redact(joined.isEmpty ? "" : joined + "\n")
+        return joined.isEmpty ? "" : joined + "\n"
+    }
+
+    /// 兼容外部调用：合并后立即脱敏。
+    func readMergedRedactedLog() -> String {
+        LogRedactor.redact(readMergedLog())
     }
 
     func exportLog(to url: URL) throws {
@@ -331,7 +336,7 @@ final class AppLogger: @unchecked Sendable {
             readable = true
             guard !data.isEmpty else { continue }
             let text = String(decoding: data, as: UTF8.self)
-            chunks.append(LogRedactor.redact(text))
+            chunks.append(text)
         }
         guard readable else { return nil }
         let joined = chunks.joined()

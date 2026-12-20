@@ -35,22 +35,6 @@ private final class DurationRecorder: @unchecked Sendable {
     }
 }
 
-private final class DiagnosticEventRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [ConnectionDiagnosticEvent] = []
-
-    func append(_ event: ConnectionDiagnosticEvent) {
-        lock.lock()
-        entries.append(event)
-        lock.unlock()
-    }
-
-    var values: [ConnectionDiagnosticEvent] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries
-    }
-}
 
 @MainActor
 final class ConnectionCoordinatorTests: XCTestCase {
@@ -390,6 +374,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coord.monitorEDIDIdentifier, "XMI3009")
         XCTAssertTrue(coord.isMonitorAttachedToMac)
         XCTAssertEqual(MonitorConnectionPreferences.load(from: defaults)?.deviceId, credentials.deviceId)
+        XCTAssertNotNil(coord.savedMonitor?.lastConnectedAt)
+        XCTAssertNotNil(MonitorConnectionPreferences.load(from: defaults)?.lastConnectedAt)
         XCTAssertEqual(try credsStore.load(deviceId: credentials.deviceId), credentials)
 
         let calls = await session.connectCalls
@@ -1150,7 +1136,6 @@ final class ConnectionCoordinatorTests: XCTestCase {
     func testCappedBackoffKeepsRetryingAfterConfiguredSequence() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
         let delays = DurationRecorder()
-        let events = DiagnosticEventRecorder()
         let coord = ConnectionCoordinator(
             session: session,
             credentialsStore: credsStore,
@@ -1164,7 +1149,6 @@ final class ConnectionCoordinatorTests: XCTestCase {
                 await Task.yield()
             })
 
-        coord.onDiagnosticEvent = { events.append($0) }
         await coord.start()
         await coord.restoreSavedMonitor()
         XCTAssertTrue(coord.isConnected)
@@ -1181,12 +1165,6 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(reconnected, "封顶退避必须持续重试直到恢复")
         let ms = delays.values.map(Self.durationMilliseconds)
         XCTAssertEqual(Array(ms.prefix(5)), [5, 10, 10, 10, 10])
-        XCTAssertTrue(events.values.contains { event in
-            if case .cappedBackoff(let host, _, let delayMs) = event {
-                return host == "192.0.2.20" && delayMs == 10
-            }
-            return false
-        }, "进入封顶慢重试应发出诊断事件：\(events.values)")
     }
 
     func testNetworkRestoreFailureContinuesBackoffReconnect() async throws {
@@ -1636,6 +1614,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
         await coord.restoreSavedMonitor()
         XCTAssertTrue(coord.isConnected)
         XCTAssertEqual(coord.lastConnectedAt, fixedNow)
+        XCTAssertEqual(coord.savedMonitor?.lastConnectedAt, fixedNow)
+        XCTAssertEqual(MonitorConnectionPreferences.load(from: defaults)?.lastConnectedAt, fixedNow)
 
         coord.handleSystemSleep()
         XCTAssertEqual(coord.lastSleepAt, fixedNow)
@@ -1650,7 +1630,6 @@ final class ConnectionCoordinatorTests: XCTestCase {
 
     func testWakeWhileConnectedWithPingFailureDisconnectsAndReconnects() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
-        let events = DiagnosticEventRecorder()
         let coord = ConnectionCoordinator(
             session: session,
             credentialsStore: credsStore,
@@ -1660,7 +1639,6 @@ final class ConnectionCoordinatorTests: XCTestCase {
             reconnectBackoff: [.milliseconds(1)],
             reconnectJitter: { $0 },
             reconnectSleeper: { _ in await Task.yield() })
-        coord.onDiagnosticEvent = { events.append($0) }
 
         await coord.start()
         await coord.restoreSavedMonitor()
@@ -1679,12 +1657,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         let disconnects = await session.disconnectCount
         XCTAssertGreaterThanOrEqual(disconnects, 1)
         XCTAssertNotNil(coord.lastDisconnectedAt)
-        XCTAssertTrue(events.values.contains { event in
-            if case .wakeProbeFailed(let host, _) = event {
-                return host == "192.0.2.20"
-            }
-            return false
-        }, "应发出唤醒探测失败事件：\(events.values)")
+        XCTAssertEqual(coord.lastFailureDetail?.category, .requestTimeout)
         let sleepLine = try XCTUnwrap(logs.values.first {
             $0.contains("系统唤醒后 ping 活性验证失败")
         })
@@ -1847,9 +1820,8 @@ final class ConnectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(line.contains("elapsedMs=4321"), line)
     }
 
-    func testConnectionFailureAndUnexpectedDisconnectEmitDiagnosticEvents() async throws {
+    func testConnectionFailureAndUnexpectedDisconnectPreserveFailureDetail() async throws {
         let (_, _, defaults, credsStore, session) = try makeSavedSetup()
-        let events = DiagnosticEventRecorder()
         let coord = ConnectionCoordinator(
             session: session,
             credentialsStore: credsStore,
@@ -1859,33 +1831,22 @@ final class ConnectionCoordinatorTests: XCTestCase {
             reconnectBackoff: [.milliseconds(1)],
             reconnectJitter: { $0 },
             reconnectSleeper: { _ in await Task.yield() })
-        coord.onDiagnosticEvent = { events.append($0) }
 
         await coord.start()
         let detail = DiagnosticErrorDetail(category: .refused, stage: .tcpConnect, posixCode: 61)
         await session.setConnectError(MonitorSessionError.connectionFailure("显示器拒绝连接", detail))
         await coord.restoreSavedMonitor()
-        XCTAssertTrue(events.values.contains { event in
-            if case .connectionFailed(let host, _, let seen) = event {
-                return host == "192.0.2.20" && seen?.posixCode == 61
-            }
-            return false
-        })
+        XCTAssertEqual(coord.lastFailureDetail?.posixCode, 61)
 
         await session.setConnectError(nil)
         await coord.restoreSavedMonitor()
         XCTAssertTrue(coord.isConnected)
         let lossDetail = DiagnosticErrorDetail(category: .connectionClosed, stage: .idle)
         await session.simulateFailure("连接已断开", detail: lossDetail)
-        let emitted = await waitUntil {
-            events.values.contains { event in
-                if case .unexpectedDisconnect(let host, let seen) = event {
-                    return host == "192.0.2.20" && seen?.category == .connectionClosed
-                }
-                return false
-            }
+        let recorded = await waitUntil {
+            coord.lastFailureDetail?.category == .connectionClosed
         }
-        XCTAssertTrue(emitted, "意外断连应发出诊断事件：\(events.values)")
+        XCTAssertTrue(recorded, "意外断连应保留设置最近一次结构化错误详情")
     }
 
     // MARK: - 启动日志、损坏配置与 SavedMonitor 兼容
@@ -1933,19 +1894,17 @@ final class ConnectionCoordinatorTests: XCTestCase {
           "deviceId": "\(String(repeating: "ab", count: 16))",
           "model": "MiTV-MFFU1",
           "adbSerial": null,
-          "packageName": "com.silencelee.agent"
+          "packageName": "com.silencelee.agent",
+          "macAddress": "aa:bb:cc:dd:ee:ff"
         }
         """
         let decoded = try JSONDecoder().decode(SavedMonitor.self, from: Data(legacyJSON.utf8))
-        XCTAssertNil(decoded.macAddress)
         XCTAssertNil(decoded.lastConnectedAt)
 
         var modern = decoded
-        modern.macAddress = "aa:bb:cc:dd:ee:ff"
         modern.lastConnectedAt = Date(timeIntervalSince1970: 1_234)
         let roundTrip = try JSONDecoder().decode(SavedMonitor.self, from: JSONEncoder().encode(modern))
         XCTAssertEqual(roundTrip, modern)
-        XCTAssertEqual(roundTrip.macAddress, "aa:bb:cc:dd:ee:ff")
         XCTAssertEqual(roundTrip.lastConnectedAt, Date(timeIntervalSince1970: 1_234))
     }
 

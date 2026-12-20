@@ -368,7 +368,10 @@ final class AgentUpgradeTests: XCTestCase {
             XCTAssertEqual(outcome, .connected)
             XCTAssertEqual(coord.agentUpgradeState, .idle)
             XCTAssertEqual(coord.capabilities.versionCode, remoteVersion)
-            XCTAssertEqual(coord.savedMonitor, saved)
+            XCTAssertNotNil(coord.savedMonitor?.lastConnectedAt)
+            var expected = saved
+            expected.lastConnectedAt = coord.savedMonitor?.lastConnectedAt
+            XCTAssertEqual(coord.savedMonitor, expected)
             let getCalls = await session.getSettingCalls
             let setCalls = await session.setSettingCalls
             XCTAssertTrue(getCalls.isEmpty, "版本不旧时不应读取 adb_enabled")
