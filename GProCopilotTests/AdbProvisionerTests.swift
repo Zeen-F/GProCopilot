@@ -531,6 +531,99 @@ final class AdbProvisionerTests: XCTestCase {
         XCTAssertEqual(second, "device", "超时回收后必须释放 channelLock，后续命令可继续执行")
         XCTAssertLessThan(Date().timeIntervalSince(secondStart), 2.0)
     }
+
+    func testCommandFailureLogsRedactedStderrSummaryAndMetadata() {
+        let token = String(repeating: "ab", count: 32)
+        let stderr = "adb: failed token=\(token) path=/Users/alice/Library\nsecond line"
+        var logs: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            onLog: { _, message in logs.append(message) },
+            commandRunner: { _, _ in
+                AdbProvisioner.ProcessResult(output: "stdout", exitCode: 7, stderr: stderr,
+                              timedOut: false, elapsed: 0.123)
+            })
+        _ = provisioner.deviceState(host: "192.0.2.20")
+        let joined = logs.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("ADB 命令失败"), joined)
+        XCTAssertTrue(joined.contains("command=get-state"), joined)
+        XCTAssertTrue(joined.contains("exitCode=7"), joined)
+        XCTAssertTrue(joined.contains("elapsedMs=123"), joined)
+        XCTAssertTrue(joined.contains("stderr="), joined)
+        XCTAssertTrue(joined.contains("<redacted>"), joined)
+        XCTAssertFalse(joined.contains(token), joined)
+        XCTAssertFalse(joined.contains("/Users/alice"), joined)
+    }
+
+    func testTimeoutLogIncludesTimedOutFlag() {
+        var logs: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            onLog: { _, message in logs.append(message) },
+            commandRunner: { _, _ in
+                AdbProvisioner.ProcessResult(output: "", exitCode: -1, stderr: "hang", timedOut: true, elapsed: 1.5)
+            })
+        _ = provisioner.deviceState(host: "192.0.2.20")
+        XCTAssertTrue(logs.joined(separator: "\n").contains("timedOut=true"))
+    }
+
+    func testPairingFailureMessageRedactsRawADBOutput() {
+        let token = String(repeating: "cd", count: 32)
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.joined(separator: " ").contains("getprop ro.product.model") {
+                    return .init(output: "MiTV-MFFU1\n", exitCode: 0)
+                }
+                if args.joined(separator: " ").contains("am broadcast") {
+                    return .init(
+                        output: "Broadcast completed: result=0, data=\"ERR:token=\(token) /Users/alice/pairing \(String(repeating: "x", count: 300))\"\n",
+                        exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+        let result = provisioner.pairMonitor(host: "192.0.2.20")
+        guard case .failure(let error) = result else {
+            XCTFail("配对应失败")
+            return
+        }
+        let message = error.localizedDescription
+        XCTAssertTrue(message.contains("<redacted>"), message)
+        XCTAssertFalse(message.contains(token), message)
+        XCTAssertFalse(message.contains("/Users/alice"), message)
+        XCTAssertLessThanOrEqual(message.count, 240)
+    }
+
+    func testUninstallFailureMessageRedactsRawADBOutput() {
+        let token = String(repeating: "ef", count: 32)
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if joined.contains("getprop ro.product.model") {
+                    return .init(output: "MiTV-MFFU1\n", exitCode: 0)
+                }
+                if joined.contains("uninstall") {
+                    return .init(output: "Failure [token=\(token) /Users/alice/uninstall]\n", exitCode: 1)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+        let result = provisioner.uninstallAgent(host: "192.0.2.20")
+        guard case .failure(let error) = result else {
+            XCTFail("卸载应失败")
+            return
+        }
+        let message = error.localizedDescription
+        XCTAssertTrue(message.contains("<redacted>"), message)
+        XCTAssertFalse(message.contains(token), message)
+        XCTAssertFalse(message.contains("/Users/alice"), message)
+    }
 }
 
 private final class AdbProvisionerTestClock: @unchecked Sendable {

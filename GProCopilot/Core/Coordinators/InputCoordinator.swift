@@ -78,11 +78,17 @@ final class InputCoordinator: ObservableObject {
         requiresMediaKeyPermission && !mediaKeyPermissionGranted
     }
 
+    /// 只读完整权限快照，供环境诊断采集；不会触发系统授权弹窗。
+    var mediaKeyPermissionStatus: MediaKeyPermissionStatus {
+        permissionStatusProvider()
+    }
+
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
         let status = permissionStatusProvider()
         let granted = status.isGranted
         if userInitiated {
-            onLog?(.info, status.diagnostic(bundlePath: Bundle.main.bundlePath))
+            onLog?(.info, LogRedactor.redact(
+                status.diagnostic(bundlePath: Bundle.main.bundlePath)))
         }
         let changed = mediaKeyPermissionGranted != granted
         mediaKeyPermissionGranted = granted

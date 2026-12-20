@@ -8,15 +8,50 @@ protocol AppUpdateInstalling: Sendable {
                  installing: @escaping @MainActor @Sendable () -> Void) async throws
 }
 
+struct AppUpdateCommandFailure: Equatable, Sendable {
+    let executableName: String
+    let exitCode: Int32
+    let stderrTail: String
+
+    var summary: String {
+        "executable=\(executableName) exitCode=\(exitCode) stderr=\(stderrTail)"
+    }
+}
+
 enum AppUpdateInstallError: LocalizedError, Equatable {
-    case unavailable, checksumMismatch, bundleMismatch, commandFailed
+    case unavailable, checksumMismatch, bundleMismatch
+    case commandFailed(AppUpdateCommandFailure)
+
     var errorDescription: String? {
         switch self {
         case .unavailable: return "当前应用位置不支持原地更新，请前往 GitHub 下载"
         case .checksumMismatch: return "下载文件校验失败，请重新下载"
         case .bundleMismatch: return "更新包的应用标识或版本不匹配，已中止安装"
-        case .commandFailed: return "无法准备更新包，请前往 GitHub 下载"
+        case .commandFailed:
+            return "无法准备更新包，请前往 GitHub 下载"
         }
+    }
+
+    var diagnosticDetail: String? {
+        guard case .commandFailed(let detail) = self else { return nil }
+        return detail.summary
+    }
+}
+
+private final class CommandStderrCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
@@ -37,7 +72,7 @@ struct AppUpdateInstaller: AppUpdateInstalling {
          temporaryRoot: URL = FileManager.default.temporaryDirectory,
          isWritable: @escaping @Sendable (URL) -> Bool = { FileManager.default.isWritableFile(atPath: $0.path) },
          download: @escaping Download = { try await AppUpdateDownload.download($0, $1, $2) },
-         run: @escaping @Sendable (String, [String]) throws -> Void = { try AppUpdateInstaller.runCommand($0, $1) },
+         run: (@Sendable (String, [String]) throws -> Void)? = nil,
          launch: @escaping @Sendable ([String]) throws -> Void = { try AppUpdateInstaller.launchReplacement($0) },
          terminate: @escaping @MainActor @Sendable () -> Void = { NSApp.terminate(nil) }) {
         self.bundleURL = bundleURL
@@ -45,7 +80,7 @@ struct AppUpdateInstaller: AppUpdateInstalling {
         self.temporaryRoot = temporaryRoot
         self.isWritable = isWritable
         self.download = download
-        self.run = run
+        self.run = run ?? { try AppUpdateInstaller.runCommand($0, $1) }
         self.launch = launch
         self.terminate = terminate
     }
@@ -139,15 +174,46 @@ struct AppUpdateInstaller: AppUpdateInstalling {
     }
 
     static func runCommand(_ executable: String, _ arguments: [String]) throws {
+        let executableName = URL(fileURLWithPath: executable).lastPathComponent
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
+        do {
+            try process.run()
+        } catch {
+            let tail = LogRedactor.tail(error.localizedDescription, maxLength: 200)
+            let detail = AppUpdateCommandFailure(executableName: executableName,
+                                                 exitCode: -1, stderrTail: tail)
+            throw AppUpdateInstallError.commandFailed(detail)
+        }
+        try? stderrPipe.fileHandleForWriting.close()
+        let capture = CommandStderrCapture()
+        let readGroup = DispatchGroup()
+        let stderrHandle = stderrPipe.fileHandleForReading
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            capture.append(stderrHandle.readDataToEndOfFile())
+            readGroup.leave()
+        }
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw AppUpdateInstallError.commandFailed }
+        if readGroup.wait(timeout: .now() + .seconds(1)) == .timedOut {
+            try? stderrHandle.close()
+            _ = readGroup.wait(timeout: .now() + .milliseconds(200))
+        } else {
+            try? stderrHandle.close()
+        }
+        let status = process.terminationStatus
+        guard status == 0 else {
+            let tail = LogRedactor.tail(capture.text, maxLength: 200)
+                .trimmingCharacters(in: .whitespaces)
+            let detail = AppUpdateCommandFailure(executableName: executableName,
+                                                 exitCode: status, stderrTail: tail)
+            throw AppUpdateInstallError.commandFailed(detail)
+        }
     }
 
     static func launchReplacement(_ arguments: [String]) throws {

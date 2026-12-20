@@ -664,4 +664,24 @@ final class AppLifecycleTests: XCTestCase {
             .loginItem
         )
     }
+
+    func testApplicationWillTerminateFlushesPendingLogWrites() throws {
+        let defaults = makeDefaults()
+        let (logger, directory) = try makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let delegate = AppLifecycleDelegate(environment: environment)
+        delegate.configure(state: state)
+
+        logger.log(.info, module: "Lifecycle", "flush-on-terminate")
+        delegate.applicationWillTerminate(Notification(name: Notification.Name("test")))
+
+        let text = try String(contentsOf: directory.appendingPathComponent("runtime.log"),
+                              encoding: .utf8)
+        XCTAssertTrue(text.contains("flush-on-terminate"),
+                      "applicationWillTerminate 必须同步 flush 日志")
+    }
 }

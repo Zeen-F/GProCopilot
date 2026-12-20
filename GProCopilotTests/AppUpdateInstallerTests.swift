@@ -149,6 +149,29 @@ final class AppUpdateInstallerTests: XCTestCase {
         XCTAssertFalse(installer.canInstallInPlace(for: release(hash: imageHash)))
     }
 
+    func testRunCommandFailureCarriesRedactedStderrDetail() throws {
+        let token = String(repeating: "ab", count: 32)
+        let script = "printf 'token=\(token) /Users/alice/secret\\n' >&2; exit 7"
+        do {
+            try AppUpdateInstaller.runCommand("/bin/sh", ["-c", script])
+            XCTFail("非零退出应失败")
+        } catch let error as AppUpdateInstallError {
+            guard case .commandFailed(let detail) = error else {
+                XCTFail("应携带命令失败详情：\(error)")
+                return
+            }
+            XCTAssertEqual(detail.executableName, "sh")
+            XCTAssertEqual(detail.exitCode, 7)
+            XCTAssertTrue(detail.stderrTail.contains("<redacted>"), detail.stderrTail)
+            XCTAssertFalse(detail.stderrTail.contains(token), detail.stderrTail)
+            XCTAssertFalse(detail.stderrTail.contains("/Users/alice"), detail.stderrTail)
+            XCTAssertTrue(error.diagnosticDetail?.contains("executable=sh") == true)
+            XCTAssertTrue(error.diagnosticDetail?.contains("exitCode=7") == true)
+        } catch {
+            XCTFail("错误类型不符：\(error)")
+        }
+    }
+
     func testRealReplacementScriptReplacesAndCleansUp() throws {
         try runReplacement(omitStaged: false)
     }

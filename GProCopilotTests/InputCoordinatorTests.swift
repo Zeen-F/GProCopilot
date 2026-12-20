@@ -22,12 +22,17 @@ final class InputCoordinatorTests: XCTestCase {
         coord.refreshMediaKeyPermissionStatus(userInitiated: true)
         coord.refreshMediaKeyPermissionStatus(userInitiated: true)
         XCTAssertTrue(coord.mediaKeyPermissionGranted)
+        XCTAssertEqual(coord.mediaKeyPermissionStatus, status)
         let diagnostics = messages.filter { $0.contains("tapCreate=") }
         XCTAssertEqual(diagnostics.count, 2)
+        let expectedBundlePath = LogRedactor.redact(Bundle.main.bundlePath)
         for message in diagnostics {
             for field in ["ax=true", "listen=true", "post=false", "tapCreate=true",
-                          "bundlePath=\(Bundle.main.bundlePath)"] {
+                          "bundlePath=\(expectedBundlePath)"] {
                 XCTAssertTrue(message.contains(field), message)
+            }
+            if Bundle.main.bundlePath.contains("/Users/") {
+                XCTAssertFalse(message.contains("/Users/\(NSUserName())/"), message)
             }
         }
     }
