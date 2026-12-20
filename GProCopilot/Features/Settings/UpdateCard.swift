@@ -5,7 +5,7 @@ struct UpdateCard: View {
     @EnvironmentObject private var state: AppState
 
     var body: some View {
-        GlassCard {
+        SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "应用更新", systemImage: "arrow.triangle.2.circlepath") {
                     StatusPill(text: "v\(state.currentAppVersion)", level: .neutral)

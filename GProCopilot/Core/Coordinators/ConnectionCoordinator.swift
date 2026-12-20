@@ -87,6 +87,171 @@ final class ConnectionCoordinator: ObservableObject {
     private let pendingAdbRestoreStore: PendingAdbRestoreStore
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
+    // Wired control is independent of Agent pairing and persistent profiles.
+    @Published private(set) var cableDisplay: CableMonitor?
+    @Published private(set) var cableValues: CableValues?
+    @Published private(set) var cableBusy = false
+    @Published private(set) var cableModeBusy = false
+    private var readTask: Task<Void, Never>?
+    private var cableGeneration = 0
+    @Published private(set) var cableTargets: [CableParameter: Int] = [:]
+    @Published private(set) var cableError: String?
+    private var cableWriter: Task<Void, Never>?
+    private var cableHUD: Set<CableParameter> = []
+
+    var wiredControlAvailable: Bool {
+        cableDisplay != nil && !isConnected && savedMonitor == nil && !isSetupInProgress
+    }
+
+    func cableValue(_ key: CableParameter) -> Int? {
+        cableTargets[key] ?? cableValues?[key]
+    }
+
+    func adjustCable(_ key: CableParameter, direction: Int, media: Bool = false) {
+        guard key == .brightness || key == .contrast, let value = cableValue(key), wiredControlAvailable else { return }
+        let target = media
+            ? MediaKeyLevels.target(current: value, direction: direction, range: 1...100)
+            : min(100, max(0, value + (direction > 0 ? 5 : -5)))
+        setCable(key, target: target, hud: true)
+    }
+
+    // Only user actions enqueue writes. Repeated changes replace the queued value
+    // for that parameter, never the other slider or a verified hardware reading.
+    func setCable(_ key: CableParameter, target: Int, hud: Bool = false) {
+        guard wiredControlAvailable, !cableModeBusy, let monitor = cableDisplay, key != .preset,
+              cableValues?.allows(key, target: target) == true, target != cableValue(key) else { return }
+        cableError = nil
+        cableTargets[key] = target
+        if hud {
+            cableHUD.insert(key)
+            TopCapsuleHUD.shared.showLevel(symbol: key.icon, title: key.title,
+                fraction: MediaKeyLevels.fraction(target), valueText: "\(target)%")
+        }
+        guard cableWriter == nil else { return }
+        let generation = cableGeneration
+        cableWriter = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(70))
+            guard let self, !Task.isCancelled, generation == self.cableGeneration else { return }
+            var needsRefresh = false
+            defer {
+                if generation == self.cableGeneration {
+                    self.cableWriter = nil
+                    self.cableTargets = [:]
+                    self.cableHUD = []
+                    if needsRefresh { self.readCableValues(force: true, clearError: false) }
+                }
+            }
+            var last: CableParameter?
+            while !Task.isCancelled, self.wiredControlAvailable, self.cableDisplay == monitor,
+                  let parameter = (self.cableTargets.keys.first { $0 != last } ?? self.cableTargets.keys.first),
+                  let wanted = self.cableTargets[parameter],
+                  let current = self.cableValues?[parameter] {
+                last = parameter
+                let actual = await CableReader.shared.change(parameter, to: wanted, expected: current, on: monitor)
+                guard !Task.isCancelled, generation == self.cableGeneration,
+                      self.wiredControlAvailable, self.cableDisplay == monitor else { return }
+                self.cableValues?[parameter] = actual
+                if actual != nil { self.cableValues?.measuredAt = Date() }
+                if actual != wanted {
+                    if actual == nil { needsRefresh = true }
+                    self.cableError = actual.map { "\(parameter.title)未调到目标值，屏幕当前为 \($0)%。" }
+                        ?? "未能确认\(parameter.title)，请刷新后重试。"
+                    if self.cableHUD.contains(parameter) {
+                        TopCapsuleHUD.shared.showStatus(title: parameter.title, value: "未确认")
+                    }
+                }
+                if actual != wanted || self.cableTargets[parameter] == wanted {
+                    self.cableTargets[parameter] = nil
+                    self.cableHUD.remove(parameter)
+                }
+            }
+        }
+    }
+
+    // Changing a preset may change all three gain levels. Keep discrete changes
+    // separate from coalesced sliders and refresh every reading before editing again.
+    func setCableColor(_ target: CableColor) {
+        guard let current = cableValues?.color, current != target,
+              cableValues?.allows(.preset, target: target.rawValue) == true else { return }
+        changeCableMode { monitor in
+            let actual = await CableReader.shared.change(.preset, to: target.rawValue,
+                                                         expected: current.rawValue, on: monitor)
+            return actual == target.rawValue ? nil : "显示器未确认色温更改，请核对屏幕菜单。"
+        }
+    }
+
+    func switchCableInput(to target: CableInput, from current: CableInput, on display: CableMonitor) {
+        guard cableDisplay == display, current != target, cableValues?.input == current,
+              cableValues?.options.inputs.contains(target) == true else { return }
+        changeCableMode { monitor in
+            switch await CableReader.shared.switchInput(to: target, expected: current, on: monitor) {
+            case .confirmed: return nil
+            case .unavailable: return "输入源已变化或暂不可用，未发送切换指令。"
+            case .unverified: return "未能确认切换结果。如需切回，请用显示器按键选择原输入源。"
+            }
+        }
+    }
+
+    private func changeCableMode(_ action: @escaping @Sendable (CableMonitor) async -> String?) {
+        guard wiredControlAvailable, let monitor = cableDisplay, !cableBusy, !cableModeBusy,
+              cableTargets.isEmpty, cableWriter == nil else { return }
+        let generation = cableGeneration
+        cableModeBusy = true
+        cableError = nil
+        cableWriter = Task { [weak self] in
+            let error = await action(monitor)
+            guard let self, !Task.isCancelled, self.cableGeneration == generation else { return }
+            defer {
+                if self.cableGeneration == generation {
+                    self.cableWriter = nil
+                    self.cableModeBusy = false
+                }
+            }
+            guard self.wiredControlAvailable, self.cableDisplay == monitor else { return }
+            let values = await CableReader.shared.measure(monitor)
+            guard !Task.isCancelled, self.cableGeneration == generation,
+                  self.wiredControlAvailable, self.cableDisplay == monitor else { return }
+            self.cableValues = values
+            self.cableError = error
+        }
+    }
+
+    private func cancelCableWrites() {
+        cableModeBusy = false
+        cableWriter?.cancel()
+        cableWriter = nil
+        cableTargets = [:]
+        cableHUD = []
+        cableError = nil
+    }
+
+    func readCableValues(force: Bool = false, clearError: Bool = true) {
+        guard let display = cableDisplay, wiredControlAvailable, !cableBusy, !cableModeBusy, cableTargets.isEmpty else { return }
+        if force && clearError { cableError = nil }
+        if !force, let previous = cableValues, Date().timeIntervalSince(previous.measuredAt) < 3 { return }
+        let generation = cableGeneration
+        cableBusy = true
+        readTask = Task { [weak self] in
+            let values = await CableReader.shared.measure(display)
+            guard let self, !Task.isCancelled, self.cableGeneration == generation else { return }
+            self.cableBusy = false
+            guard !self.isConnected, self.cableDisplay == display else { return }
+            if self.cableTargets.isEmpty { self.cableValues = values }
+        }
+    }
+
+    private func updateCableDisplay(_ result: MonitorEDIDReadResult) {
+        let current = CableMonitor.attached(result)
+        if current != cableDisplay {
+            cableGeneration &+= 1
+            cancelCableWrites()
+            readTask?.cancel()
+            cableBusy = false
+            cableValues = nil
+            cableDisplay = current
+        }
+        readCableValues()
+    }
     private var saleNameRefreshTask: Task<Void, Never>?
     private var saleNameRefreshKey: String?
 
@@ -152,6 +317,8 @@ final class ConnectionCoordinator: ObservableObject {
     }
 
     deinit {
+        readTask?.cancel()
+        cableWriter?.cancel()
         sessionTask?.cancel()
         reconnectTask?.cancel()
         saleNameRefreshTask?.cancel()
@@ -282,6 +449,7 @@ final class ConnectionCoordinator: ObservableObject {
         cancelAutomaticReconnect()
         resetSaleNameRefresh()
         agentUninstallState = .idle
+        cancelCableWrites()
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在配置显示器 Agent..."
@@ -878,6 +1046,7 @@ final class ConnectionCoordinator: ObservableObject {
     func refreshAttachmentState() {
         let result = edidReader()
         lastEDIDResult = result
+        updateCableDisplay(result)
         let attached: Bool
         if case .available = result { attached = true } else { attached = false }
         guard attached != isMonitorAttachedToMac else { return }

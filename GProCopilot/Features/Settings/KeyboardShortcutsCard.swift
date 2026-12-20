@@ -6,21 +6,40 @@ struct KeyboardShortcutsCard: View {
     @State private var error: String?
 
     var body: some View {
-        GlassCard {
+        SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "键盘与快捷键", systemImage: "keyboard") {
-                    Button("添加快捷键", systemImage: "plus") {
-                        do { try state.addCustomHotkey(); error = nil }
-                        catch { self.error = error.localizedDescription }
+                    if state.localCable == nil {
+                        Button("添加快捷键", systemImage: "plus") {
+                            do { try state.addCustomHotkey(); error = nil }
+                            catch { self.error = error.localizedDescription }
+                        }
+                        .appButton()
                     }
-                    .appButton()
                 }
 
-                mediaKeys
-
-                CardDivider()
-
-                customHotkeys
+                if state.localCable != nil {
+                    ControlToggle(title: "有线显示器全局快捷键",
+                                  subtitle: "按住 Control + Option + Command，每次调整 5%。",
+                                  systemImage: "command", isOn: $state.cableKeysEnabled)
+                    if state.cableKeysEnabled {
+                        SettingsRow(title: "亮度", systemImage: "sun.max") { Text("⌃⌥⌘ ↑ / ↓") }
+                        SettingsRow(title: "对比度", systemImage: "circle.lefthalf.filled") { Text("⌃⌥⌘ ← / →") }
+                        if !state.input.unavailableCableKeys.isEmpty {
+                            Text("未能注册的方向键  " + state.input.unavailableCableKeys.joined(separator: "  "))
+                                .font(AppTypography.cardSubtitle).foregroundStyle(AppColors.warning)
+                        }
+                    }
+                    CardDivider()
+                    ControlToggle(title: "使用 Mac 亮度键",
+                                  subtitle: "仅在指针位于外接屏时生效。需授予辅助功能权限。",
+                                  systemImage: "sun.max", isOn: $state.mediaBrightnessKeysEnabled,
+                                  isEnabled: !state.brightness.isActive)
+                } else {
+                    mediaKeys
+                    CardDivider()
+                    customHotkeys
+                }
             }
         }
     }

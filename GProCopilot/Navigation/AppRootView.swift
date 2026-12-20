@@ -33,8 +33,8 @@ struct AppRootView: View {
         }
         .modifier(AppWindowChrome())
         .onAppear { state.onNativePageAppear(state.activeNativePage) }
-        .onChange(of: state.isConnected) {
-            guard state.activeNativePage.needsConnection, !state.isConnected else { return }
+        .onChange(of: state.canOpenPage(state.activeNativePage)) {
+            guard !state.canOpenPage(state.activeNativePage) else { return }
             state.selectPage(.overview)
         }
         .alert("预设与自动任务", isPresented: Binding(
@@ -93,8 +93,12 @@ struct AppRootView: View {
     private func detailView(for page: NativePage) -> some View {
         switch page {
         case .overview: OverviewView()
-        case .picture: DisplayView()
-        case .audio: AudioView()
+        case .picture:
+            if let monitor = state.localCable { CableDisplayPage(monitor: monitor) }
+            else if state.isConnected { DisplayView() }
+        case .audio:
+            if let monitor = state.localCable { CableAudioPage(monitor: monitor) }
+            else if state.isConnected { AudioView() }
         case .game: GamingView()
         case .light: AmbientLightView()
         case .automation: AutomationView()

@@ -35,6 +35,27 @@ final class InputCoordinator: ObservableObject {
     var isTargetAttachedProvider: (@MainActor () -> Bool)?
     var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
     var onUserBacklightAdjusted: ((Int) -> Void)?
+    var cableBrightnessDisplay: (() -> CGDirectDisplayID?)?
+    var adjustCable: ((CableParameter, Int, Bool) -> Void)?
+    @Published private(set) var unavailableCableKeys: [String] = []
+    @Published var cableKeysEnabled: Bool {
+        didSet {
+            defaults.set(cableKeysEnabled, forKey: AppPreferenceKey.cableKeys)
+            syncShortcuts()
+        }
+    }
+    private var activeCableParameters = Set<CableParameter>()
+
+    func setCableParameters(_ keys: Set<CableParameter>) {
+        guard activeCableParameters != keys else { return }
+        activeCableParameters = keys
+        syncShortcuts()
+    }
+
+    private func syncShortcuts() {
+        let keys = CableKey.all.filter { cableKeysEnabled && activeCableParameters.contains($0.parameter) }
+        unavailableCableKeys = shortcutRegistrar.sync(customHotkeys, cable: keys)
+    }
 
     private let pipeline: ControlPipeline
     private let defaults: UserDefaults
@@ -54,6 +75,7 @@ final class InputCoordinator: ObservableObject {
         self.permissionStatusProvider = statusProvider
         self.mediaKeyPermissionGranted = statusProvider().isGranted
         self.customHotkeys = Self.loadJSON([ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
+        self.cableKeysEnabled = defaults.object(forKey: AppPreferenceKey.cableKeys) as? Bool ?? true
         self.mediaBrightnessKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaBrightness)
         self.mediaVolumeKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaVolume)
 
@@ -134,11 +156,11 @@ final class InputCoordinator: ObservableObject {
 
     private func persistHotkeys() {
         if let data = try? JSONEncoder().encode(customHotkeys) { defaults.set(data, forKey: AppPreferenceKey.shortcuts) }
-        shortcutRegistrar.sync(customHotkeys)
+        syncShortcuts()
     }
 
     func applyHotkeys() {
-        shortcutRegistrar.sync(customHotkeys)
+        syncShortcuts()
         applyMediaKeyTap()
     }
 
@@ -166,8 +188,13 @@ final class InputCoordinator: ObservableObject {
     private func wireInputHandlers() {
         shortcutRegistrar.onTrigger = { [weak self] bindingID in
             Task { @MainActor [weak self] in
-                guard let self,
-                      let binding = self.customHotkeys.first(where: { $0.id == bindingID }) else { return }
+                guard let self else { return }
+                if let key = CableKey.all.first(where: { $0.id == bindingID }) {
+                    guard self.cableKeysEnabled, self.activeCableParameters.contains(key.parameter) else { return }
+                    self.adjustCable?(key.parameter, key.direction, false)
+                    return
+                }
+                guard let binding = self.customHotkeys.first(where: { $0.id == bindingID }) else { return }
                 await self.triggerCustomHotkey(binding.action)
             }
         }
@@ -188,7 +215,15 @@ final class InputCoordinator: ObservableObject {
     }
 
     private func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
-        MediaKeyInterception.shouldHandle(
+        if kind.isBrightness, let target = cableBrightnessDisplay?() {
+            guard mediaBrightnessKeysEnabled, isBrightnessSyncActiveProvider?() != true else { return false }
+            let mouse = NSEvent.mouseLocation
+            return NSScreen.screens.contains { screen in
+                let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                return screen.frame.contains(mouse) && id?.uint32Value == target
+            }
+        }
+        return MediaKeyInterception.shouldHandle(
             kind: kind,
             canControl: canControlProvider?() ?? false,
             targetAttached: isTargetAttachedProvider?() ?? true,
@@ -239,6 +274,10 @@ final class InputCoordinator: ObservableObject {
     // MARK: - 媒体键与快捷键触发分发
 
     private func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
+        if kind.isBrightness, cableBrightnessDisplay?() != nil {
+            adjustCable?(.brightness, kind == .brightnessUp ? 1 : -1, true)
+            return
+        }
         guard canControlProvider?() ?? false else {
             onLog?(.warn, "显示器未连接或未接入本机，忽略媒体键")
             return

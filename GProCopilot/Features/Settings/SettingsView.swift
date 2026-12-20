@@ -9,8 +9,27 @@ struct SettingsView: View {
     @AppStorage(AppPreferenceKey.windowCloseBehavior) private var closeBehaviorRaw = WindowCloseBehavior.closeWindow.rawValue
 
     var body: some View {
+        ScrollViewReader { scroll in
+            settingsPage
+                .task(id: state.pendingSettingsSection) {
+                    guard let section = state.pendingSettingsSection else { return }
+                    // The target card is below the fold in the single-column layout.
+                    await Task.yield()
+                    guard !Task.isCancelled, state.activeNativePage == .settings,
+                          state.pendingSettingsSection == section else { return }
+                    scroll.scrollTo(section, anchor: section == .keyboard ? .center : .top)
+                    state.pendingSettingsSection = nil
+                }
+        }
+    }
+
+    private var settingsPage: some View {
         PageScrollView {
-            PageHeader(title: "设置", subtitle: "设备连接、外观偏好与键盘快捷键")
+            if state.localCable != nil {
+                Text("设置").font(AppTypography.pageTitle).accessibilityAddTraits(.isHeader)
+            } else {
+                PageHeader(title: "设置", subtitle: "设备连接、外观偏好与键盘快捷键")
+            }
 
             if state.shouldShowMediaKeyPermissionBanner {
                 permissionBanner
@@ -19,12 +38,14 @@ struct SettingsView: View {
             OverviewPair {
                 VStack(spacing: AppSpacing.lg) {
                     MonitorConnectionCard(showsDeviceInformation: true)
+                        .id(AppState.SettingsSection.connection)
                     UpdateCard()
                 }
             } right: {
                 VStack(spacing: AppSpacing.lg) {
                     appearanceCard
                     KeyboardShortcutsCard()
+                        .id(AppState.SettingsSection.keyboard)
                 }
             }
         }
@@ -48,7 +69,7 @@ struct SettingsView: View {
     // MARK: - 外观与启动
 
     private var appearanceCard: some View {
-        GlassCard {
+        SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "外观与启动", systemImage: "paintbrush")
 
@@ -93,12 +114,14 @@ struct SettingsView: View {
                     )
                 }
 
-                ControlToggle(
-                    title: "连接时恢复上次亮度与音量",
-                    subtitle: "仅在显示器接入本机时生效，开启亮度跟随时背光由曲线接管",
-                    systemImage: "arrow.counterclockwise.circle",
-                    isOn: $state.restoreOnConnect
-                )
+                if state.localCable == nil {
+                    ControlToggle(
+                        title: "连接时恢复上次亮度与音量",
+                        subtitle: "仅在显示器接入本机时生效，开启亮度跟随时背光由曲线接管",
+                        systemImage: "arrow.counterclockwise.circle",
+                        isOn: $state.restoreOnConnect
+                    )
+                }
             }
         }
     }
@@ -135,5 +158,19 @@ struct SettingsView: View {
                 closeBehaviorRaw = WindowCloseBehavior.allCases[index].rawValue
             }
         )
+    }
+}
+
+/// Use the same contrast and insets as the rest of the wired interface.
+struct SettingsSurface<Content: View>: View {
+    @EnvironmentObject private var state: AppState
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if state.localCable == nil {
+            GlassCard { content }
+        } else {
+            CablePanel { content }
+        }
     }
 }

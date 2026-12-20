@@ -22,6 +22,9 @@ struct AppMenuBarPanel: View {
                 brightnessSection
                 volumeSection
                 sourceSection
+            } else if state.localCable != nil {
+                CableMenuControls()
+                    .modifier(MenuBarControlCard())
             } else {
                 disconnectedPrompt
             }
@@ -48,13 +51,18 @@ struct AppMenuBarPanel: View {
 
     private var header: some View {
         HStack(spacing: AppSpacing.xs) {
-            displayIcon(highlighted: state.isConnected)
+            displayIcon(highlighted: state.isConnected || state.localCable != nil)
             VStack(alignment: .leading, spacing: 3) {
-                Text(state.isConnected ? state.displayName : "GPro Copilot")
+                Text(state.isConnected || state.localCable != nil ? state.displayName : "GPro Copilot")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(AppColors.primaryText)
                     .lineLimit(1)
-                    .help(state.isConnected ? state.displayName : "GPro Copilot")
+                    .help(state.isConnected || state.localCable != nil ? state.displayName : "GPro Copilot")
+                if let local = state.localCable {
+                    Text((state.connection.cableValues?.source ?? local.identifier) + "  ·  DDC/CI")
+                        .font(AppTypography.helper)
+                        .foregroundStyle(AppColors.secondaryText)
+                }
                 if state.isConnected {
                     HStack(spacing: 4) {
                         Circle()

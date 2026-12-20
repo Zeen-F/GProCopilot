@@ -136,6 +136,21 @@ enum KeyCodeCatalog {
     }
 }
 
+/// Temporary shortcuts owned only while the local XMI3007 is available.
+struct CableKey {
+    let id = UUID()
+    let parameter: CableParameter
+    let direction: Int
+    let key: String
+    static let modifier = "Ctrl + Alt + Cmd"
+    static let all: [CableKey] = [
+        CableKey(parameter: .brightness, direction: 1, key: "↑"),
+        CableKey(parameter: .brightness, direction: -1, key: "↓"),
+        CableKey(parameter: .contrast, direction: 1, key: "→"),
+        CableKey(parameter: .contrast, direction: -1, key: "←")
+    ]
+}
+
 /// 使用 Carbon `RegisterEventHotKey` 注册全局快捷键，无需媒体键接管权限。
 final class GlobalShortcutRegistrar {
     private static let signature: OSType = 0x4750_524F // 'GPRO'
@@ -144,6 +159,8 @@ final class GlobalShortcutRegistrar {
     private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var bindingIDs: [UInt32: UUID] = [:]
     private var nextNumericID: UInt32 = 1
+    private var localKeyMonitor: Any?
+    private var lastDispatch: (id: UUID, time: TimeInterval, local: Bool)?
 
     var onTrigger: ((UUID) -> Void)?
 
@@ -152,12 +169,16 @@ final class GlobalShortcutRegistrar {
     }
 
     /// 用新的快捷键列表全量替换当前注册项，精确注销旧的 `EventHotKeyRef`。
-    func sync(_ bindings: [ShortcutBinding]) {
+    @discardableResult
+    func sync(_ bindings: [ShortcutBinding], cable: [CableKey] = []) -> [String] {
         unregisterAll()
-        let enabled = bindings.filter(\.isEnabled)
-        guard !enabled.isEmpty else { return }
+        let custom = bindings.filter(\.isEnabled)
+        let enabled = custom.map { (id: $0.id, key: $0.key, modifier: $0.modifier) }
+            + cable.map { (id: $0.id, key: $0.key, modifier: CableKey.modifier) }
+        guard !enabled.isEmpty else { return [] }
 
         installHandlerIfNeeded()
+        guard eventHandler != nil else { return cable.map(\.key) }
 
         for binding in enabled {
             guard let keyCode = KeyCodeCatalog.keyCode(for: binding.key) else { continue }
@@ -173,7 +194,7 @@ final class GlobalShortcutRegistrar {
                 modifiers,
                 hotKeyID,
                 GetApplicationEventTarget(),
-                0,
+                cable.contains(where: { $0.id == binding.id }) ? UInt32(kEventHotKeyExclusive) : 0,
                 &ref
             )
             if status == noErr, let ref {
@@ -181,6 +202,21 @@ final class GlobalShortcutRegistrar {
                 bindingIDs[numericID] = binding.id
             }
         }
+        let registered = cable.filter { bindingIDs.values.contains($0.id) }
+        if !registered.isEmpty {
+            // Some keyboards send a key directly to the focused application.
+            // Accept only our registered combinations, without a system event tap.
+            localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let flags = event.modifierFlags.intersection([.control, .command, .option, .shift])
+                guard let self, flags == [.control, .command, .option],
+                      let binding = registered.first(where: {
+                          KeyCodeCatalog.keyCode(for: $0.key) == UInt32(event.keyCode)
+                      }) else { return event }
+                self.dispatch(binding.id, local: true)
+                return nil
+            }
+        }
+        return cable.filter { !bindingIDs.values.contains($0.id) }.map(\.key)
     }
 
     /// 注销全部热键并移除 Carbon 事件处理器。
@@ -198,6 +234,9 @@ final class GlobalShortcutRegistrar {
         }
         hotKeyRefs.removeAll()
         bindingIDs.removeAll()
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
+        localKeyMonitor = nil
+        lastDispatch = nil
     }
 
     private func installHandlerIfNeeded() {
@@ -223,6 +262,7 @@ final class GlobalShortcutRegistrar {
                     &hotKeyID
                 )
                 guard err == noErr else { return err }
+                guard hotKeyID.signature == GlobalShortcutRegistrar.signature else { return OSStatus(eventNotHandledErr) }
                 let registrar = Unmanaged<GlobalShortcutRegistrar>.fromOpaque(userData).takeUnretainedValue()
                 registrar.handleHotKey(id: hotKeyID.id)
                 return noErr
@@ -239,6 +279,14 @@ final class GlobalShortcutRegistrar {
 
     private func handleHotKey(id: UInt32) {
         guard let uuid = bindingIDs[id] else { return }
+        dispatch(uuid, local: false)
+    }
+
+    private func dispatch(_ uuid: UUID, local: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let previous = lastDispatch, previous.local != local, previous.id == uuid,
+           now - previous.time < 0.08 { return }
+        lastDispatch = (uuid, now, local)
         onTrigger?(uuid)
     }
 }

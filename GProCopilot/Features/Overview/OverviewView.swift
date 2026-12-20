@@ -4,6 +4,14 @@ struct OverviewView: View {
     @EnvironmentObject private var state: AppState
 
     var body: some View {
+        if let monitor = state.localCable {
+            CableOverview(monitor: monitor)
+        } else {
+            standardOverview
+        }
+    }
+
+    private var standardOverview: some View {
         PageScrollView(spacing: AppSpacing.lg) {
             PageHeader(
                 title: "概览",

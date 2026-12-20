@@ -37,6 +37,8 @@ final class AppState: ObservableObject {
     private var snapshotRevision: UInt64 = 0
     @Published private(set) var loadingPages: Set<String> = []
     @Published private(set) var activeNativePage: NativePage = .overview
+    enum SettingsSection { case connection, keyboard }
+    @Published var pendingSettingsSection: SettingsSection?
     @Published var menuBarPanelVisible = false
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var sourceSwitchError: String?
@@ -246,6 +248,24 @@ final class AppState: ObservableObject {
 
         input.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
         input.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
+        input.cableBrightnessDisplay = { [weak self] in
+            guard let self, self.connection.cableValues?.brightness != nil else { return nil }
+            return self.localCable?.displayID
+        }
+        input.adjustCable = { [weak self] parameter, direction, media in
+            self?.connection.adjustCable(parameter, direction: direction, media: media)
+        }
+        // Read the current state after @Published has delivered its will-change notifications.
+        connection.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let available = [CableParameter.brightness, .contrast].filter {
+                    self.localCable != nil && self.connection.cableValues?[$0] != nil
+                }
+                self.input.setCableParameters(Set(available))
+            }
+            .store(in: &cancellables)
         input.canControlProvider = { [weak self] in
             guard let self else { return false }
             return self.isConnected
@@ -316,6 +336,7 @@ final class AppState: ObservableObject {
                         guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
                     }
                     self.refreshMediaKeyPermissionStatus()
+                    if self.localCable != nil { self.connection.readCableValues() }
                     self.refreshSystemHDRState()
                     self.logger.log(.info, module: "App", "应用或主窗口激活，刷新活跃页面")
                     self.refreshActivePage()
@@ -574,14 +595,18 @@ final class AppState: ObservableObject {
     var activeMonitorModel: MonitorModel? {
         connection.activeMonitorModel.isIdentified ? connection.activeMonitorModel : nil
     }
-    var monitorEDIDIdentifier: String? { connection.monitorEDIDIdentifier }
+    var localCable: CableMonitor? {
+        connection.wiredControlAvailable ? connection.cableDisplay : nil
+    }
+    var monitorEDIDIdentifier: String? { localCable?.identifier ?? connection.monitorEDIDIdentifier }
     var displayName: String {
+        if let localCable { return localCable.name }
         let model = connection.activeMonitorModel
         if model.isIdentified { return model.displayName }
         if let sale = connection.activeSaleModelName, !sale.isEmpty { return sale }
         return "GPro Copilot"
     }
-    var monitorModelSubtitle: String { connection.activeMonitorModel.subtitle ?? "Monitor" }
+    var monitorModelSubtitle: String { localCable?.identifier ?? connection.activeMonitorModel.subtitle ?? "Monitor" }
 
     func discoverMonitors() {
         Task { await connection.discoverMonitors() }
@@ -689,11 +714,22 @@ final class AppState: ObservableObject {
         selectPage(page)
     }
 
+    func showSettingsSection(_ section: SettingsSection) {
+        pendingSettingsSection = section
+        selectPage(.settings)
+    }
+
+    func canOpenPage(_ page: NativePage) -> Bool {
+        !page.needsConnection || isConnected ||
+            (localCable != nil && (page == .picture || page == .audio))
+    }
+
     /// 侧边栏与主菜单共用的页面切换入口：当前页以 `activeNativePage` 为单一数据源，
     /// 需要连接的页面在未连接时回退到概览。
     func selectPage(_ page: NativePage) {
-        let target = page.needsConnection && !isConnected ? .overview : page
+        let target = canOpenPage(page) ? page : .overview
         guard activeNativePage != target else { return }
+        if target != .settings { pendingSettingsSection = nil }
         activeNativePage = target
         refreshActivePage()
     }
@@ -704,6 +740,10 @@ final class AppState: ObservableObject {
     }
 
     func refreshActivePage() {
+        if localCable != nil {
+            if activeNativePage.section == .control { connection.readCableValues() }
+            return
+        }
         switch activeNativePage {
         case .overview: refreshPage("overview")
         case .picture: refreshPage("picture")
@@ -1228,6 +1268,10 @@ final class AppState: ObservableObject {
     func updateCustomHotkey(_ binding: ShortcutBinding) throws { try input.updateCustomHotkey(binding) }
     func recordCustomHotkey(id: UUID, modifier: String, key: String) throws { try input.recordCustomHotkey(id: id, modifier: modifier, key: key) }
     func removeCustomHotkey(id: UUID) { input.removeCustomHotkey(id: id) }
+    var cableKeysEnabled: Bool {
+        get { input.cableKeysEnabled }
+        set { input.cableKeysEnabled = newValue }
+    }
     var mediaBrightnessKeysEnabled: Bool {
         get { input.mediaBrightnessKeysEnabled }
         set { input.mediaBrightnessKeysEnabled = newValue }

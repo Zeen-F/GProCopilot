@@ -252,7 +252,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
     /// 从主菜单跳转页面：先写入目标页再唤起主窗口；未连接时拒绝需要连接的页面。
     func openPage(_ page: NativePage) {
         guard let state = appState else { return }
-        guard !page.needsConnection || state.isConnected else { return }
+        guard state.canOpenPage(page) else { return }
         // 直接更新 activeNativePage，避免依赖 AppRootView 消费请求造成菜单勾选滞后。
         state.selectPage(page)
         environment.mainWindowPresenter.showMainWindow()
@@ -272,7 +272,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
             return false
         }
         menuItem.state = state.activeNativePage == page ? .on : .off
-        return !page.needsConnection || state.isConnected
+        return state.canOpenPage(page)
     }
 
     private func presentLaunchUI(for mode: AppLaunchMode, state: AppState) {

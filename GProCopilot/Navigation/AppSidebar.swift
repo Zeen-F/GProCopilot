@@ -19,25 +19,27 @@ struct AppSidebar: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(NativePageSection.allCases) { section in
-                            if section != .control {
-                                Text(section.title)
-                                    .font(AppTypography.sectionLabel)
-                                    .foregroundStyle(AppColors.tertiaryText)
-                                    .padding(.leading, 10)
-                                    .padding(.top, 18)
-                                    .padding(.bottom, 6)
+                        if state.localCable != nil {
+                            ForEach([NativePage.overview, .picture, .audio]) { page in
+                                row(page)
                             }
-
-                            ForEach(section.pages) { page in
-                                SidebarRow(
-                                    page: page,
-                                    selected: selection == page,
-                                    enabled: !page.needsConnection || state.isConnected,
-                                    showsUpdateDot: page == .settings && state.hasUnignoredUpdate
-                                ) {
-                                    selection = page
+                            Divider().padding(.horizontal, 9).padding(.vertical, 10)
+                            if selection == .automation || !state.presetConfiguration.profiles.isEmpty
+                                || !state.presetConfiguration.rules.isEmpty {
+                                row(.automation)
+                            }
+                            row(.settings)
+                        } else {
+                            ForEach(NativePageSection.allCases) { section in
+                                if section != .control {
+                                    Text(section.title)
+                                        .font(AppTypography.sectionLabel)
+                                        .foregroundStyle(AppColors.tertiaryText)
+                                        .padding(.leading, 10)
+                                        .padding(.top, 18)
+                                        .padding(.bottom, 6)
                                 }
+                                ForEach(section.pages) { page in row(page) }
                             }
                         }
                     }
@@ -59,6 +61,19 @@ struct AppSidebar: View {
         )
     }
 
+    private func row(_ page: NativePage) -> some View {
+        SidebarRow(
+            page: page,
+            selected: selection == page,
+            enabled: state.canOpenPage(page),
+            showsUpdateDot: page == .settings && state.hasUnignoredUpdate
+        ) {
+            selection = page
+        }
+        .help(state.canOpenPage(page) ? page.title : "请先连接显示器。")
+        .padding(.vertical, state.localCable == nil ? 0 : 2)
+    }
+
     private var sidebarWidths: (min: CGFloat, ideal: CGFloat, max: CGFloat) {
         switch layoutClass {
         case .compact:
@@ -74,23 +89,27 @@ struct AppSidebar: View {
 
     private var deviceHeader: some View {
         HStack(spacing: AppSpacing.sm) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                AppColors.accent.opacity(0.18),
-                                AppColors.accent.opacity(0.07)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+            if state.localCable != nil {
+                CableMonitorArt(width: 39).frame(height: 39)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    AppColors.accent.opacity(0.18),
+                                    AppColors.accent.opacity(0.07)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
-                    )
-                Image(systemName: "display")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(AppColors.accent)
+                    Image(systemName: "display")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(AppColors.accent)
+                }
+                .frame(width: 36, height: 36)
             }
-            .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.displayName)
@@ -109,7 +128,7 @@ struct AppSidebar: View {
 
     private var connectionFooter: some View {
         Button {
-            state.navigate(to: .settings)
+            state.showSettingsSection(.connection)
         } label: {
             HStack(spacing: AppSpacing.xs) {
                 DeviceStatusIndicator(level: connectionLevel, text: connectionText)
@@ -139,7 +158,9 @@ struct AppSidebar: View {
         switch state.connectionStatus {
         case .connecting: return .warning
         case .connected: return .success
-        case .disconnected: return .neutral
+        case .disconnected:
+            if state.localCable == nil { return .neutral }
+            return state.connection.cableValues?.hasReadings == false ? .warning : .success
         }
     }
 
@@ -148,7 +169,10 @@ struct AppSidebar: View {
             return state.isMonitorAttachedToMac ? "显示器已连接" : "显示器未挂到本机"
         }
         switch state.connectionStatus {
-        case .disconnected: return "未连接"
+        case .disconnected:
+            if state.localCable == nil { return "未连接" }
+            if state.connection.cableValues?.hasReadings == false { return "已连接 · 无读数" }
+            return "有线连接 · DDC/CI"
         case .connecting: return "连接中"
         case .connected: return "已连接"
         }

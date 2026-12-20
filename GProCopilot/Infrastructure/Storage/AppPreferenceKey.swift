@@ -11,6 +11,7 @@ enum AppPreferenceKey {
 
     // MARK: - 快捷键与媒体键
     static let shortcuts = "gpro.input.shortcuts"
+    static let cableKeys = "gpro.input.xmi3007Keys"
     static let mediaBrightness = "gpro.input.mediaBrightness"
     static let mediaVolume = "gpro.input.mediaVolume"
 
