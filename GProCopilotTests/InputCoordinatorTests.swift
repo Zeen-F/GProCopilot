@@ -332,6 +332,64 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertTrue(coord.requiresMediaKeyPermission)
     }
 
+    func testMediaKeyTapStaysDisabledWhenDisconnectedOrDetached() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaVolumeKeysEnabled = true
+
+        coord.canControlProvider = { false }
+        coord.isTargetAttachedProvider = { true }
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty)
+        XCTAssertFalse(coord.mediaKeyTap.isRunning)
+        XCTAssertTrue(coord.requiresMediaKeyPermission)
+
+        coord.canControlProvider = { true }
+        coord.isTargetAttachedProvider = { false }
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty)
+        XCTAssertFalse(coord.mediaKeyTap.isRunning)
+        XCTAssertTrue(coord.requiresMediaKeyPermission)
+
+        coord.canControlProvider = { false }
+        coord.isTargetAttachedProvider = { false }
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty)
+        XCTAssertFalse(coord.mediaKeyTap.isRunning)
+        XCTAssertTrue(coord.requiresMediaKeyPermission)
+    }
+
+    func testMediaKeyTapRestoresKeysWhenConnectedAndAttached() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        var connected = false
+        var attached = false
+        coord.canControlProvider = { connected }
+        coord.isTargetAttachedProvider = { attached }
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaVolumeKeysEnabled = true
+
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty)
+        XCTAssertFalse(coord.mediaKeyTap.isRunning)
+
+        connected = true
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty,
+                      "仅连接但显示器未挂载本机时不得启用 Tap")
+
+        attached = true
+        coord.applyMediaKeyTap()
+        XCTAssertEqual(coord.mediaKeyTap.enabledKeys,
+                       [.brightnessUp, .brightnessDown, .volumeUp, .volumeDown, .mute])
+
+        attached = false
+        coord.applyMediaKeyTap()
+        XCTAssertTrue(coord.mediaKeyTap.enabledKeys.isEmpty)
+        XCTAssertFalse(coord.mediaKeyTap.isRunning)
+    }
+
     func testMediaKeyTriggerUsesCustomSteps() async {
         let session = RecordingMonitorSession()
         await session.setConnected()

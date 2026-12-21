@@ -221,7 +221,14 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         (Int(keyType) << 16) | (down ? 0x0A00 : 0x0B00)
     }
 
-    func testSystemDefinedAndKeyDownMediaKeyParsing() {
+    func testEventMaskOnlyListensToSystemDefinedEvents() {
+        let mask = MediaKeyTap.eventMask
+        XCTAssertEqual(mask, CGEventMask(1) << 14)
+        XCTAssertNotEqual(mask & (CGEventMask(1) << 14), 0)
+        XCTAssertEqual(mask & (CGEventMask(1) << CGEventType.keyDown.rawValue), 0)
+    }
+
+    func testSystemDefinedMediaKeyParsing() {
         let up = MediaKeyKind.parseSystemDefined(data1: data1(keyType: 2, down: true))
         XCTAssertEqual(up.kind, .brightnessUp)
         XCTAssertTrue(up.isDown)
@@ -243,16 +250,6 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertTrue(MediaKeyKind.volumeDown.isVolume)
         XCTAssertTrue(MediaKeyKind.mute.isVolume)
         XCTAssertFalse(MediaKeyKind.brightnessUp.isVolume)
-
-        XCTAssertEqual(MediaKeyKind.fromKeyDownCode(144), .brightnessUp)
-        XCTAssertEqual(MediaKeyKind.fromKeyDownCode(145), .brightnessDown)
-        XCTAssertEqual(MediaKeyKind.fromKeyDownCode(72), .volumeUp)
-        XCTAssertEqual(MediaKeyKind.fromKeyDownCode(73), .volumeDown)
-        XCTAssertEqual(MediaKeyKind.fromKeyDownCode(74), .mute)
-        // 标准功能键走 Carbon RegisterEventHotKey 绑定，不在此映射
-        for keyCode in [122, 120, 109, 103, 111, 0] as [Int64] {
-            XCTAssertNil(MediaKeyKind.fromKeyDownCode(keyCode))
-        }
     }
 
     // MARK: - 音频输出设备匹配

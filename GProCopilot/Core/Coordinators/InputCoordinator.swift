@@ -71,7 +71,7 @@ final class InputCoordinator: ObservableObject {
     private let pipeline: ControlPipeline
     private let defaults: UserDefaults
     private let shortcutRegistrar: GlobalShortcutRegistrar
-    private let mediaKeyTap: MediaKeyTap
+    let mediaKeyTap: MediaKeyTap
     private let permissionStatusProvider: () -> MediaKeyPermissionStatus
 
     init(pipeline: ControlPipeline, defaults: UserDefaults = .standard,
@@ -186,16 +186,20 @@ final class InputCoordinator: ObservableObject {
         applyMediaKeyTap()
     }
 
-    private func applyMediaKeyTap() {
+    func applyMediaKeyTap() {
+        let canIntercept = (canControlProvider?() ?? false)
+            && (isTargetAttachedProvider?() ?? false)
         var enabledKeys: Set<MediaKeyKind> = []
-        if mediaBrightnessKeysEnabled {
-            enabledKeys.insert(.brightnessUp)
-            enabledKeys.insert(.brightnessDown)
-        }
-        if mediaVolumeKeysEnabled {
-            enabledKeys.insert(.volumeUp)
-            enabledKeys.insert(.volumeDown)
-            enabledKeys.insert(.mute)
+        if canIntercept {
+            if mediaBrightnessKeysEnabled {
+                enabledKeys.insert(.brightnessUp)
+                enabledKeys.insert(.brightnessDown)
+            }
+            if mediaVolumeKeysEnabled {
+                enabledKeys.insert(.volumeUp)
+                enabledKeys.insert(.volumeDown)
+                enabledKeys.insert(.mute)
+            }
         }
 
         if !mediaKeyTap.configure(enabledKeys: enabledKeys) {

@@ -207,7 +207,10 @@ final class AppState: ObservableObject {
         connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         connection.$sessionState.sink { [weak self] state in
-            guard let self, !state.isConnected else { return }
+            guard let self else { return }
+            // `@Published` 在 willSet 阶段同步派发，延后到下一轮主线程再读取连接态。
+            Task { @MainActor [weak self] in self?.input.applyMediaKeyTap() }
+            guard !state.isConnected else { return }
             // 会话断开/失效时兜底释放拖动隔离，避免快照广播被永久屏蔽。
             self.isMonitorVolumeDragging = false
             self.isMonitorBacklightDragging = false
@@ -242,6 +245,7 @@ final class AppState: ObservableObject {
 
         connection.onAttachmentChanged = { [weak self] attached in
             guard let self else { return }
+            self.input.applyMediaKeyTap()
             self.refreshSystemHDRState()
             guard attached else { return }
             self.invalidateRefreshes()
@@ -318,6 +322,7 @@ final class AppState: ObservableObject {
                 self.logger.log(.info, module: "App", "系统唤醒，刷新活跃页面")
                 await self.connection.handleSystemWake()
                 self.connection.refreshAttachmentState()
+                self.input.applyMediaKeyTap()
                 self.refreshSystemHDRState()
                 self.invalidateRefreshes()
                 self.refreshActivePage()
