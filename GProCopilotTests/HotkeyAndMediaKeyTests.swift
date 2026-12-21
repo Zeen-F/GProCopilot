@@ -104,6 +104,11 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: -1, range: 0...100, customStep: 100), 0)
     }
 
+    func testBacklightSymbolFollowsDisplayKind() {
+        XCTAssertEqual(MediaKeyLevels.backlightSymbol(isBuiltin: false), "display")
+        XCTAssertEqual(MediaKeyLevels.backlightSymbol(isBuiltin: true), "laptopcomputer")
+    }
+
     func testVolumeSymbolsFollowAudibleLevelBoundaries() {
         let cases: [(Int, String)] = [
             (-1, "speaker.slash.fill"), (0, "speaker.slash.fill"),

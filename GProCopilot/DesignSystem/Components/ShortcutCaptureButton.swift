@@ -15,10 +15,15 @@ struct ShortcutCaptureButton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.xxs) {
-            Button(isCapturing ? "请按键…（Esc 取消）" : formattedShortcut) {
+            Button {
                 isCapturing ? stopCapturing() : startCapturing()
+            } label: {
+                Text(buttonTitle)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .appButton()
+            .help(buttonTitle)
 
             if let validationHint {
                 Text(validationHint)
@@ -26,7 +31,13 @@ struct ShortcutCaptureButton: View {
                     .foregroundStyle(AppColors.warning)
             }
         }
+        .onChange(of: modifier) { _, _ in validationHint = nil }
+        .onChange(of: key) { _, _ in validationHint = nil }
         .onDisappear { stopCapturing() }
+    }
+
+    private var buttonTitle: String {
+        isCapturing ? "请按键…（Esc 取消）" : formattedShortcut
     }
 
     private var formattedShortcut: String {
@@ -39,7 +50,6 @@ struct ShortcutCaptureButton: View {
     private func startCapturing() {
         stopCapturing()
         isCapturing = true
-        validationHint = nil
 
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -74,6 +84,7 @@ struct ShortcutCaptureButton: View {
 
     private func stopCapturing() {
         isCapturing = false
+        validationHint = nil
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil

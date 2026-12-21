@@ -109,7 +109,6 @@ struct SettingsView: View {
 
                 ControlPicker(
                     title: "关闭主窗口时",
-                    subtitle: "仅关闭窗口时应用会在菜单栏后台运行",
                     systemImage: "xmark.square",
                     options: Self.closeBehaviorOptions,
                     selection: closeBehaviorSelectionBinding
@@ -119,7 +118,6 @@ struct SettingsView: View {
 
                 ControlToggle(
                     title: "登录时自动启动",
-                    subtitle: "登录后自动启动 GPro Copilot",
                     systemImage: "arrow.clockwise.circle",
                     isOn: Binding(get: { state.isAutostartEnabled },
                                   set: { value in state.setAutostart(value) })
@@ -143,7 +141,6 @@ struct SettingsView: View {
 
                 ControlToggle(
                     title: "连接时恢复上次亮度与音量",
-                    subtitle: "仅在显示器接入本机时生效，开启亮度跟随时背光由曲线接管",
                     systemImage: "arrow.counterclockwise.circle",
                     isOn: $state.restoreOnConnect
                 )

@@ -96,23 +96,37 @@ struct KeyboardShortcutsCard: View {
 
     @ViewBuilder
     private var customHotkeys: some View {
-        if state.customHotkeys.isEmpty {
-            Text("未配置自定义快捷键。可按需添加精密控光或氛围灯的快捷切换。")
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        ForEach(state.customHotkeys) { binding in
-            VStack(alignment: .leading, spacing: AppSpacing.xs) {
-                HStack(spacing: AppSpacing.sm) {
-                    actionPicker(binding)
-                    deleteButton(binding)
-                }
-                recorder(binding)
+        VStack(alignment: .leading, spacing: AppSpacing.xs) {
+            if state.customHotkeys.isEmpty {
+                Text("未配置自定义快捷键。可按需添加精密控光或氛围灯的快捷切换。")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(state.customHotkeys) { binding in
+                hotkeyRow(binding)
+            }
+            if let error {
+                StatusBanner(title: error, level: .warning)
             }
         }
-        if let error {
-            StatusBanner(title: error, level: .warning)
+    }
+
+    private func hotkeyRow(_ binding: ShortcutBinding) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            actionPicker(binding)
+            recorder(binding)
+            deleteButton(binding)
+        }
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.vertical, AppSpacing.xs)
+        .background {
+            RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous)
+                .fill(AppColors.controlFill)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous)
+                .strokeBorder(AppColors.subtleStroke, lineWidth: 1)
         }
     }
 
@@ -126,7 +140,9 @@ struct KeyboardShortcutsCard: View {
             ForEach(ShortcutAction.allCases) { Text($0.label).tag($0) }
         }
         .labelsHidden()
-        .frame(maxWidth: .infinity)
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func recorder(_ binding: ShortcutBinding) -> some View {
@@ -139,13 +155,16 @@ struct KeyboardShortcutsCard: View {
                 return error.localizedDescription
             }
         }
+        .frame(maxWidth: 180, alignment: .trailing)
     }
 
     private func deleteButton(_ binding: ShortcutBinding) -> some View {
         Button(role: .destructive) { state.removeCustomHotkey(id: binding.id) } label: {
             Image(systemName: "trash")
+                .foregroundStyle(AppColors.secondaryText)
         }
-        .appButton()
+        .buttonStyle(.plain)
+        .fixedSize()
         .help("删除快捷键")
     }
 }

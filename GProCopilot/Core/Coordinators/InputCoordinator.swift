@@ -41,7 +41,9 @@ final class InputCoordinator: ObservableObject {
     }
 
     var onLog: ((LogLevel, String) -> Void)?
-    var showHUD: (String, String) -> Void = { TopCapsuleHUD.shared.showStatus(title: $0, value: $1) }
+    var showHUD: (String, String, String) -> Void = {
+        TopCapsuleHUD.shared.showStatus(symbol: $0, title: $1, value: $2)
+    }
     /// 自动匹配关键字（EDID 产品名 + 已识别机型名 + 注册表产品名）。
     /// 为空表示不做设备过滤，只保留连接/挂载判断。
     var autoMatchKeywordsProvider: (@MainActor () -> [String])?
@@ -303,13 +305,13 @@ final class InputCoordinator: ObservableObject {
                 let current = min(max(snap.localDimming ?? 0, 0), 3)
                 let next = action == .localDimmingToggle ? (current == 0 ? 3 : 0) : (current + 1) % 4
                 try await pipeline.setLocalDimming(next)
-                showHUD("精密控光", ["关", "低", "中", "高"][next])
+                showHUD("square.stack.3d.up", "精密控光", ["关", "低", "中", "高"][next])
             case .ambientLightToggle, .ambientLightCycle:
                 let current = snap.lightMode ?? 4
                 let next = action == .ambientLightToggle ? (current == 4 ? lastNonOffLightMode : 4) : (current + 1) % 5
                 try await pipeline.setLightMode(next)
                 if next != 4 { lastNonOffLightMode = next }
-                showHUD("氛围灯", ControlOptionCatalog.AmbientLight.modeLabel(for: next))
+                showHUD("lightbulb.fill", "氛围灯", ControlOptionCatalog.AmbientLight.modeLabel(for: next))
             }
         } catch { onLog?(.error, "快捷键写入失败 \(error.localizedDescription)") }
     }
@@ -325,7 +327,7 @@ final class InputCoordinator: ObservableObject {
     private func adjustBacklightByMediaKey(direction: Int, current: Int) {
         let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100,
                                            customStep: mediaBrightnessStep)
-        TopCapsuleHUD.shared.showLevel(symbol: "sun.max.fill", title: "背光",
+        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.backlightSymbol(isBuiltin: false), title: "背光",
                                        fraction: MediaKeyLevels.fraction(target),
                                        valueText: "\(target)%")
         onUserBacklightAdjusted?(target)

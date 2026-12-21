@@ -313,7 +313,7 @@ final class AppStateTests: XCTestCase {
             await session.setConnected()
             await session.setSettings(["atmosphere_light_switcher_pm2": "2"])
             let state = makeState(session)
-            state.input.showHUD = { _, _ in }
+            state.input.showHUD = { _, _, _ in }
             await eventually { state.isConnected }
             state.onNativePageAppear(.light)
             await eventually { state.snapshot.lightMode == 2 && state.loadingPages.isEmpty }

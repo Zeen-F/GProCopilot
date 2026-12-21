@@ -179,7 +179,7 @@ final class InputCoordinatorTests: XCTestCase {
         coord.mediaBrightnessStep = 5
         coord.mediaVolumeStep = 10
         coord.canControlProvider = { true }
-        coord.showHUD = { _, _ in }
+        coord.showHUD = { _, _, _ in }
         coord.onUserBacklightAdjusted = { _ in }
         var snapshot = MonitorSnapshot.empty
         snapshot.backlight = 40
@@ -208,7 +208,7 @@ final class InputCoordinatorTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
         coord.canControlProvider = { true }
-        coord.showHUD = { _, _ in }
+        coord.showHUD = { _, _, _ in }
         var snapshot = MonitorSnapshot.empty
         snapshot.lightMode = 4
         coord.snapshotProvider = { snapshot }
@@ -232,7 +232,7 @@ final class InputCoordinatorTests: XCTestCase {
         var snapshot = MonitorSnapshot.empty
         snapshot.localDimming = 1; snapshot.lightMode = 2
         coord.snapshotProvider = { snapshot }
-        coord.showHUD = { _, _ in }
+        coord.showHUD = { _, _, _ in }
         await coord.triggerCustomHotkey(.localDimmingToggle)
         await coord.triggerCustomHotkey(.localDimmingCycle)
         await coord.triggerCustomHotkey(.ambientLightToggle)
@@ -246,12 +246,37 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(writes.filter { $0.hasPrefix("light=") }, ["light=off", "light=solid", "light=off"])
     }
 
+    func testCustomHotkeyHUDPassesActionSymbols() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        var hud: [(String, String, String)] = []
+        coord.showHUD = { symbol, title, value in
+            hud.append((symbol, title, value))
+        }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.localDimming = 0
+        snapshot.lightMode = 4
+        coord.snapshotProvider = { snapshot }
+
+        await coord.triggerCustomHotkey(.localDimmingToggle)
+        await coord.triggerCustomHotkey(.ambientLightToggle)
+
+        XCTAssertEqual(hud.count, 2)
+        XCTAssertEqual(hud.first?.0, "square.stack.3d.up")
+        XCTAssertEqual(hud.first?.1, "精密控光")
+        XCTAssertEqual(hud.last?.0, "lightbulb.fill")
+        XCTAssertEqual(hud.last?.1, "氛围灯")
+    }
+
     func testIgnoredAndFailedHotkeysLogAtCorrectLevels() async {
         let session = RecordingMonitorSession()
         await session.setConnected()
         let pipeline = ControlPipeline(session: session)
         let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
-        coord.showHUD = { _, _ in }
+        coord.showHUD = { _, _, _ in }
         var levels: [LogLevel] = []
         coord.onLog = { level, _ in levels.append(level) }
         coord.canControlProvider = { false }

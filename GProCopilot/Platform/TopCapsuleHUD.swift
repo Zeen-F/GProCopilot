@@ -7,7 +7,7 @@ import SwiftUI
 final class TopCapsuleHUD {
     static let shared = TopCapsuleHUD()
 
-    static let levelSize = NSSize(width: 236, height: 48)
+    static let levelSize = NSSize(width: 236, height: 40)
     static let statusSize = NSSize(width: 220, height: 44)
 
     /// 顶部胶囊与菜单栏面板共用的纯几何定位计算。
@@ -201,22 +201,16 @@ private struct TopCapsuleHUDView: View {
                 .foregroundStyle(.primary)
                 .frame(width: 20)
 
-            VStack(alignment: .leading, spacing: 7) {
-                Text(content.title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.primary.opacity(0.12))
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: proxy.size.width * min(max(content.fraction, 0), 1))
-                    }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.primary.opacity(0.12))
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: proxy.size.width * min(max(content.fraction, 0), 1))
                 }
-                .frame(height: 5)
-                .animation(.easeOut(duration: 0.12), value: content.fraction)
             }
+            .frame(height: 5)
+            .animation(.easeOut(duration: 0.12), value: content.fraction)
 
             Text(content.value)
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -226,6 +220,9 @@ private struct TopCapsuleHUDView: View {
         }
         .padding(.leading, 16)
         .padding(.trailing, 14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(content.title)
+        .accessibilityValue(content.value)
     }
 
     private var statusBody: some View {

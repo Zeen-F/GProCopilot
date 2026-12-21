@@ -37,6 +37,11 @@ enum MediaKeyLevels {
         return min(max(value, range.lowerBound), range.upperBound)
     }
 
+    /// 背光 HUD 图标：内建屏与外接屏使用不同符号。
+    static func backlightSymbol(isBuiltin: Bool) -> String {
+        isBuiltin ? "laptopcomputer" : "display"
+    }
+
     /// 音量 HUD 与静音切换共用四级符号。
     static func volumeSymbol(value: Int, muted: Bool) -> String {
         if muted || value <= 0 { return "speaker.slash.fill" }
