@@ -7,14 +7,30 @@ import Foundation
 enum MediaKeyLevels {
     static let notchCount = 16
 
+    /// 解析自定义步长输入：留空或 `<= 0` 恢复系统默认 16 档，`1...100` 返回原值，
+    /// 超过 100 夹紧为 100；非法文本回退到上一次有效值。
+    static func parseCustomStep(_ raw: String, fallback: Int) -> Int {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return 0 }
+        guard let value = Int(trimmed) else { return fallback }
+        if value <= 0 { return 0 }
+        return min(value, 100)
+    }
+
     /// 按一格后应写入的目标值。
     ///
     /// - Parameters:
     ///   - current: 设备当前值（可能来自预设或滑块，不一定是档位值）。
     ///   - direction: 正数调高、负数调低。
     ///   - range: 音量 `0...100`、背光 `1...100`。
-    static func target(current: Int, direction: Int, range: ClosedRange<Int>) -> Int {
+    ///   - customStep: 自定义步长；`0` 表示系统默认 16 档，`1...100` 按百分比步长增减。
+    static func target(current: Int, direction: Int, range: ClosedRange<Int>, customStep: Int = 0) -> Int {
         let clamped = min(max(current, range.lowerBound), range.upperBound)
+        let step = min(max(customStep, 0), 100)
+        if step > 0 {
+            let value = clamped + direction * step
+            return min(max(value, range.lowerBound), range.upperBound)
+        }
         let notch = Int((Double(clamped) / 100.0 * Double(notchCount)).rounded())
         let next = min(max(notch + (direction >= 0 ? 1 : -1), 0), notchCount)
         let value = Int((Double(next) / Double(notchCount) * 100.0).rounded())

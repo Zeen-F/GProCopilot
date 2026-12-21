@@ -80,6 +80,30 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertEqual(MediaKeyLevels.fraction(240), 1)
     }
 
+    func testCustomStepParsingAndTargets() {
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("", fallback: 7), 0)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("   ", fallback: 7), 0)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("0", fallback: 7), 0)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("-5", fallback: 7), 0)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("1", fallback: 7), 1)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("5", fallback: 7), 5)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep(" 100 ", fallback: 7), 100)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("150", fallback: 7), 100)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("abc", fallback: 7), 7)
+        XCTAssertEqual(MediaKeyLevels.parseCustomStep("5a", fallback: 9), 9)
+
+        XCTAssertEqual(MediaKeyLevels.target(current: 43, direction: 1, range: 0...100), 50)
+        XCTAssertEqual(MediaKeyLevels.target(current: 43, direction: 1, range: 0...100, customStep: 0), 50)
+        XCTAssertEqual(MediaKeyLevels.target(current: 43, direction: 1, range: 0...100, customStep: 5), 48)
+        XCTAssertEqual(MediaKeyLevels.target(current: 43, direction: -1, range: 0...100, customStep: 5), 38)
+        XCTAssertEqual(MediaKeyLevels.target(current: 98, direction: 1, range: 1...100, customStep: 5), 100)
+        XCTAssertEqual(MediaKeyLevels.target(current: 4, direction: -1, range: 1...100, customStep: 5), 1)
+        XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: 1, range: 1...100, customStep: 100), 100)
+        XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: -1, range: 1...100, customStep: 100), 1)
+        XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: 1, range: 0...100, customStep: 100), 100)
+        XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: -1, range: 0...100, customStep: 100), 0)
+    }
+
     func testVolumeSymbolsFollowAudibleLevelBoundaries() {
         let cases: [(Int, String)] = [
             (-1, "speaker.slash.fill"), (0, "speaker.slash.fill"),

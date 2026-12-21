@@ -141,6 +141,67 @@ final class InputCoordinatorTests: XCTestCase {
         }
     }
 
+    func testMediaKeyCustomStepsPersistAndNormalize() {
+        let d = defaults()
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        var coord = InputCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertEqual(coord.mediaBrightnessStep, 0)
+        XCTAssertEqual(coord.mediaVolumeStep, 0)
+
+        coord.mediaBrightnessStep = 5
+        coord.mediaVolumeStep = 100
+        XCTAssertEqual(d.integer(forKey: AppPreferenceKey.mediaBrightnessStep), 5)
+        XCTAssertEqual(d.integer(forKey: AppPreferenceKey.mediaVolumeStep), 100)
+
+        coord = InputCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertEqual(coord.mediaBrightnessStep, 5)
+        XCTAssertEqual(coord.mediaVolumeStep, 100)
+
+        coord.mediaBrightnessStep = 150
+        coord.mediaVolumeStep = -3
+        XCTAssertEqual(coord.mediaBrightnessStep, 100)
+        XCTAssertEqual(coord.mediaVolumeStep, 0)
+        XCTAssertEqual(d.integer(forKey: AppPreferenceKey.mediaBrightnessStep), 100)
+        XCTAssertEqual(d.integer(forKey: AppPreferenceKey.mediaVolumeStep), 0)
+
+        d.set(999, forKey: AppPreferenceKey.mediaBrightnessStep)
+        d.set(-9, forKey: AppPreferenceKey.mediaVolumeStep)
+        let normalized = InputCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertEqual(normalized.mediaBrightnessStep, 100)
+        XCTAssertEqual(normalized.mediaVolumeStep, 0)
+    }
+
+    func testMediaKeyTriggerUsesCustomSteps() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessStep = 5
+        coord.mediaVolumeStep = 10
+        coord.canControlProvider = { true }
+        coord.showHUD = { _, _ in }
+        coord.onUserBacklightAdjusted = { _ in }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.backlight = 40
+        snapshot.volume = 50
+        coord.snapshotProvider = { snapshot }
+
+        await coord.handleMediaKeyTrigger(.brightnessUp)
+        await coord.handleMediaKeyTrigger(.volumeUp)
+
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            let writes = await session.writes
+            let hasBrightness = writes.contains { $0 == "backlight=45" || $0 == "ramp=45" }
+            let hasVolume = writes.contains("volume=60")
+            if hasBrightness && hasVolume { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let writes = await session.writes
+        XCTAssertTrue(writes.contains { $0 == "backlight=45" || $0 == "ramp=45" }, "\(writes)")
+        XCTAssertTrue(writes.contains("volume=60"), "\(writes)")
+    }
+
     func testLightCycleIncludesEveryModeAndDefaultToggleUsesLighting() async {
         let session = RecordingMonitorSession()
         await session.setConnected()

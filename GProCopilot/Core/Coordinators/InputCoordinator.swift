@@ -23,6 +23,23 @@ final class InputCoordinator: ObservableObject {
         }
     }
 
+    /// 自定义媒体键步长：`0` 表示系统默认 16 档，`1...100` 为百分比步长。
+    @Published var mediaBrightnessStep: Int {
+        didSet {
+            let normalized = Self.normalizedStep(mediaBrightnessStep)
+            if normalized != mediaBrightnessStep { mediaBrightnessStep = normalized }
+            defaults.set(normalized, forKey: AppPreferenceKey.mediaBrightnessStep)
+        }
+    }
+
+    @Published var mediaVolumeStep: Int {
+        didSet {
+            let normalized = Self.normalizedStep(mediaVolumeStep)
+            if normalized != mediaVolumeStep { mediaVolumeStep = normalized }
+            defaults.set(normalized, forKey: AppPreferenceKey.mediaVolumeStep)
+        }
+    }
+
     var onLog: ((LogLevel, String) -> Void)?
     var showHUD: (String, String) -> Void = { TopCapsuleHUD.shared.showStatus(title: $0, value: $1) }
     /// 自动匹配关键字（EDID 产品名 + 已识别机型名 + 注册表产品名）。
@@ -56,6 +73,10 @@ final class InputCoordinator: ObservableObject {
         self.customHotkeys = Self.loadJSON([ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
         self.mediaBrightnessKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaBrightness)
         self.mediaVolumeKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaVolume)
+        self.mediaBrightnessStep = Self.normalizedStep(
+            defaults.integer(forKey: AppPreferenceKey.mediaBrightnessStep))
+        self.mediaVolumeStep = Self.normalizedStep(
+            defaults.integer(forKey: AppPreferenceKey.mediaVolumeStep))
 
         wireInputHandlers()
     }
@@ -91,8 +112,8 @@ final class InputCoordinator: ObservableObject {
                 status.diagnostic(bundlePath: Bundle.main.bundlePath)))
         }
         let changed = mediaKeyPermissionGranted != granted
-        mediaKeyPermissionGranted = granted
         if changed {
+            mediaKeyPermissionGranted = granted
             onLog?(granted ? .info : .warn, granted
                    ? "媒体键接管权限已授权，正在重新注册监听"
                    : "媒体键接管权限已撤销，媒体键接管将失效")
@@ -244,7 +265,7 @@ final class InputCoordinator: ObservableObject {
 
     // MARK: - 媒体键与快捷键触发分发
 
-    private func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
+    func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
         guard canControlProvider?() ?? false else {
             onLog?(.warn, "显示器未连接或未接入本机，忽略媒体键")
             return
@@ -302,7 +323,8 @@ final class InputCoordinator: ObservableObject {
 
     /// 背光：16 档刻度，最低 1%，不会卡在 0。
     private func adjustBacklightByMediaKey(direction: Int, current: Int) {
-        let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100)
+        let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100,
+                                           customStep: mediaBrightnessStep)
         TopCapsuleHUD.shared.showLevel(symbol: "sun.max.fill", title: "背光",
                                        fraction: MediaKeyLevels.fraction(target),
                                        valueText: "\(target)%")
@@ -314,7 +336,8 @@ final class InputCoordinator: ObservableObject {
 
     /// 音量：16 档刻度，0% 与 100% 各占一格端点。
     private func adjustVolumeByMediaKey(direction: Int, current: Int) {
-        let target = MediaKeyLevels.target(current: current, direction: direction, range: 0...100)
+        let target = MediaKeyLevels.target(current: current, direction: direction, range: 0...100,
+                                           customStep: mediaVolumeStep)
         TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.volumeSymbol(value: target, muted: false),
                                        title: "音量",
                                        fraction: MediaKeyLevels.fraction(target),
@@ -329,6 +352,10 @@ final class InputCoordinator: ObservableObject {
                                        fraction: next ? 0 : MediaKeyLevels.fraction(currentVolume),
                                        valueText: next ? "静音" : "\(currentVolume)%")
         performWrite { [self] in try await pipeline.setMuted(next) }
+    }
+
+    private static func normalizedStep(_ value: Int) -> Int {
+        min(max(value, 0), 100)
     }
 
     private static func loadJSON<T: Decodable>(_ type: T.Type, key: String, from defaults: UserDefaults) -> T? {

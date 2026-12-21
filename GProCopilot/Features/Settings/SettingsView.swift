@@ -14,6 +14,7 @@ struct SettingsView: View {
 
             if state.shouldShowMediaKeyPermissionBanner {
                 permissionBanner
+                    .transition(.opacity)
             }
 
             OverviewPair {
@@ -84,7 +85,11 @@ struct SettingsView: View {
         return StatusBanner(
             title: guide.title, message: guide.message, level: .warning,
             secondaryActionTitle: "重新检测",
-            secondaryAction: { state.refreshMediaKeyPermissionStatus(userInitiated: true) },
+            secondaryAction: {
+                withAnimation(AppAnimation.disclosure) {
+                    state.refreshMediaKeyPermissionStatus(userInitiated: true)
+                }
+            },
             actionTitle: "打开系统设置", action: { state.requestMediaKeyPermission() })
     }
 

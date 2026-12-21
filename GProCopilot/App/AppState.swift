@@ -1274,6 +1274,14 @@ final class AppState: ObservableObject {
         get { input.mediaVolumeKeysEnabled }
         set { input.mediaVolumeKeysEnabled = newValue }
     }
+    var mediaBrightnessStep: Int {
+        get { input.mediaBrightnessStep }
+        set { input.mediaBrightnessStep = newValue }
+    }
+    var mediaVolumeStep: Int {
+        get { input.mediaVolumeStep }
+        set { input.mediaVolumeStep = newValue }
+    }
 
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
         input.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
