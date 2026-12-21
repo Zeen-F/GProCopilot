@@ -270,6 +270,15 @@ final class AppState: ObservableObject {
         input.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
         }
+        input.isBuiltinBrightnessAvailableProvider = { [weak self] in
+            self?.brightness.isBuiltinAvailable ?? false
+        }
+        input.currentBuiltinBrightnessProvider = { [weak self] in
+            self?.brightness.currentBuiltinBrightness()
+        }
+        input.setBuiltinBrightnessProvider = { [weak self] value in
+            self?.brightness.applyMediaKeyBuiltinBrightness(value) ?? false
+        }
         hdrDimming.canControlProvider = { [weak self] in self?.isConnected ?? false }
         hdrDimming.isSuspendedProvider = { [weak self] in
             guard let self else { return true }
@@ -1281,6 +1290,10 @@ final class AppState: ObservableObject {
     var mediaVolumeStep: Int {
         get { input.mediaVolumeStep }
         set { input.mediaVolumeStep = newValue }
+    }
+    var mediaBrightnessTargetMode: BrightnessKeyTargetMode {
+        get { input.mediaBrightnessTargetMode }
+        set { input.mediaBrightnessTargetMode = newValue }
     }
 
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {

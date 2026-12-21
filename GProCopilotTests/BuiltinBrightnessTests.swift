@@ -14,6 +14,8 @@ private var registeredBrightnessCallback: DisplayServicesBrightnessNotifyCB?
 private var registeredBrightnessContext: UnsafeMutableRawPointer?
 private var brightnessUnregisterCount = 0
 private var notificationBrightnessReads = 0
+private var registeredBrightnessDisplayID: CGDirectDisplayID = 0
+private var unregisteredBrightnessDisplayID: CGDirectDisplayID = 0
 
 private final class RampWriteRecorder: @unchecked Sendable {
     let lock = NSLock()
@@ -80,6 +82,101 @@ final class BuiltinBrightnessTests: XCTestCase {
         coordinator.enabled = false
         XCTAssertEqual(brightnessUnregisterCount, 1)
         XCTAssertFalse(defaults.bool(forKey: AppPreferenceKey.brightnessSyncEnabled))
+    }
+
+    @MainActor
+    func testMediaKeyBuiltinRampUsesTargetAsNextBaseAndClampsMinimum() async throws {
+        lastWrittenBrightness = 0.2
+        let reader = BuiltinBrightness(
+            getBrightness: { _, out in out.pointee = lastWrittenBrightness; return 0 },
+            setBrightness: fakeSetBrightness,
+            displayID: 99,
+            isAsleep: { _ in false },
+            activeDisplayProvider: { _ in true })
+        let suite = "BrightnessMediaKey.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = RecordingMonitorSession()
+        let coordinator = BrightnessSyncCoordinator(
+            pipeline: ControlPipeline(session: session), session: session,
+            builtinReader: reader, defaults: defaults)
+
+        XCTAssertTrue(coordinator.applyMediaKeyBuiltinBrightness(0.55))
+        XCTAssertEqual(coordinator.builtinBrightness ?? -1, 0.55, accuracy: 0.001)
+        XCTAssertTrue(reader.isRamping)
+        // 渐变中连按基准值应取上一次目标，而非硬件中间值。
+        XCTAssertEqual(coordinator.currentBuiltinBrightness() ?? -1, 0.55, accuracy: 0.001)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(Double(lastWrittenBrightness), 0.55, accuracy: 0.002)
+        XCTAssertFalse(reader.isRamping)
+
+        XCTAssertTrue(coordinator.applyMediaKeyBuiltinBrightness(0.0))
+        XCTAssertEqual(coordinator.builtinBrightness ?? -1, 0.01, accuracy: 0.001)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(Double(lastWrittenBrightness), 0.01, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testMediaKeyBuiltinRampTicksOnlyAfterCompletion() async throws {
+        lastWrittenBrightness = 0.2
+        let reader = BuiltinBrightness(
+            getBrightness: { _, out in out.pointee = lastWrittenBrightness; return 0 },
+            setBrightness: fakeSetBrightness,
+            registerNotification: { _, _, _ in 0 },
+            unregisterNotification: { _, _ in 0 },
+            displayID: 99,
+            isAsleep: { _ in false },
+            activeDisplayProvider: { _ in true })
+        let suite = "BrightnessMediaKeyTickOrder.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: AppPreferenceKey.brightnessSyncEnabled)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let coordinator = BrightnessSyncCoordinator(
+            pipeline: ControlPipeline(session: session), session: session,
+            builtinReader: reader, defaults: defaults)
+        coordinator.start(displayNameProvider: { "MiMonitor" }, canControlProvider: { true },
+                          isPresetBusyProvider: { false }, isHDRProvider: { false },
+                          supportsBacklightRampProvider: { false })
+        try await Task.sleep(for: .milliseconds(250))
+        let baseline = await session.writes.count
+
+        XCTAssertTrue(coordinator.applyMediaKeyBuiltinBrightness(0.55))
+        try await Task.sleep(for: .milliseconds(90))
+        let beforeRampCompletion = await session.writes.count
+        XCTAssertEqual(beforeRampCompletion, baseline,
+                       "ramp 未完成前不得提前 tick 外接背光同步")
+
+        try await Task.sleep(for: .milliseconds(400))
+        let afterRampCompletion = await session.writes.count
+        XCTAssertGreaterThan(afterRampCompletion, baseline,
+                             "ramp 完成后应 tick 一次并驱动外接背光")
+    }
+
+    @MainActor
+    func testUnregisterUsesOriginallyRegisteredDisplayAfterRefresh() {
+        registeredBrightnessDisplayID = 0
+        unregisteredBrightnessDisplayID = 0
+        let reader = BuiltinBrightness(
+            getBrightness: { _, out in out.pointee = 0.5; return 0 },
+            registerNotification: { displayID, _, _ in
+                registeredBrightnessDisplayID = displayID
+                return 0
+            },
+            unregisterNotification: { displayID, _ in
+                unregisteredBrightnessDisplayID = displayID
+                return 0
+            },
+            displayID: 123_456_789,
+            isAsleep: { _ in false },
+            activeDisplayProvider: { _ in false })
+        XCTAssertTrue(reader.startBrightnessObserver { _ in })
+        XCTAssertEqual(registeredBrightnessDisplayID, 123_456_789)
+        _ = reader.refreshDisplayIfNeeded()
+        reader.stopBrightnessObserver()
+        XCTAssertEqual(unregisteredBrightnessDisplayID, 123_456_789,
+                       "注销必须使用注册时的 displayID")
     }
 
     @MainActor

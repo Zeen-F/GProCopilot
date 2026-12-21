@@ -109,6 +109,24 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertEqual(MediaKeyLevels.backlightSymbol(isBuiltin: true), "laptopcomputer")
     }
 
+    func testBuiltinBrightnessTargetsKeepMinimumAndUseCustomSteps() {
+        XCTAssertEqual(MediaKeyLevels.builtinPercent(from: 0), 1)
+        XCTAssertEqual(MediaKeyLevels.builtinPercent(from: 0.5), 50)
+        XCTAssertEqual(MediaKeyLevels.builtinPercent(from: 1), 100)
+
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 0.0, direction: -1), 1)
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 0.0, direction: 1), 6)
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 0.5, direction: 1, customStep: 5), 55)
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 0.5, direction: -1, customStep: 5), 45)
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 1.0, direction: 1, customStep: 100), 100)
+        XCTAssertEqual(MediaKeyLevels.builtinTarget(currentNormalized: 0.0, direction: -1, customStep: 100), 1)
+
+        XCTAssertEqual(MediaKeyLevels.builtinNormalized(forPercent: 0), 0.01, accuracy: 0.0001)
+        XCTAssertEqual(MediaKeyLevels.builtinNormalized(forPercent: 1), 0.01, accuracy: 0.0001)
+        XCTAssertEqual(MediaKeyLevels.builtinNormalized(forPercent: 55), 0.55, accuracy: 0.0001)
+        XCTAssertEqual(MediaKeyLevels.builtinNormalized(forPercent: 120), 1.0, accuracy: 0.0001)
+    }
+
     func testVolumeSymbolsFollowAudibleLevelBoundaries() {
         let cases: [(Int, String)] = [
             (-1, "speaker.slash.fill"), (0, "speaker.slash.fill"),
@@ -131,7 +149,9 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
                                  brightness: Bool = true,
                                  volume: Bool = true,
                                  syncActive: Bool = false,
-                                 mouseOnMonitor: Bool = true,
+                                 targetMode: BrightnessKeyTargetMode = .followMouse,
+                                 currentScreen: BrightnessTargetScreen = .externalTarget,
+                                 builtinAvailable: Bool = false,
                                  audioMatches: Bool = true) -> Bool {
         MediaKeyInterception.shouldHandle(
             kind: kind,
@@ -140,7 +160,9 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
             brightnessKeysEnabled: brightness,
             volumeKeysEnabled: volume,
             brightnessSyncActive: syncActive,
-            mouseOnTargetMonitor: mouseOnMonitor,
+            targetMode: targetMode,
+            currentScreen: currentScreen,
+            builtinAvailable: builtinAvailable,
             audioOutputMatches: audioMatches)
     }
 
@@ -151,10 +173,30 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertFalse(shouldIntercept(.brightnessUp, targetAttached: false))
         XCTAssertFalse(shouldIntercept(.volumeUp, targetAttached: false))
 
-        XCTAssertTrue(shouldIntercept(.brightnessUp))
-        XCTAssertFalse(shouldIntercept(.brightnessUp, mouseOnMonitor: false))
-        XCTAssertFalse(shouldIntercept(.brightnessDown, brightness: false))
+        // 亮度跟随开启时允许应用拦截内建屏亮度键，但内建屏不可用时必须放行。
         XCTAssertFalse(shouldIntercept(.brightnessUp, syncActive: true))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: true, builtinAvailable: true))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: true,
+                                      targetMode: .externalOnly, currentScreen: .otherExternal,
+                                      builtinAvailable: true))
+
+        // 非跟随模式下：followMouse 仅拦截外接目标屏与可用内建屏，第三屏放行。
+        XCTAssertTrue(shouldIntercept(.brightnessUp))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, currentScreen: .builtin, builtinAvailable: true))
+        XCTAssertFalse(shouldIntercept(.brightnessUp, currentScreen: .builtin, builtinAvailable: false))
+        XCTAssertFalse(shouldIntercept(.brightnessUp, currentScreen: .otherExternal))
+        // externalOnly 恒路由到外接目标屏，即使鼠标在内建屏或第三屏。
+        XCTAssertTrue(shouldIntercept(.brightnessUp, targetMode: .externalOnly, currentScreen: .builtin))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, targetMode: .externalOnly, currentScreen: .otherExternal))
+        XCTAssertFalse(shouldIntercept(.brightnessDown, brightness: false))
+
+        // 未连接/未挂载时任何模式都不得拦截。
+        for mode in BrightnessKeyTargetMode.allCases {
+            XCTAssertFalse(shouldIntercept(.brightnessUp, canControl: false, targetMode: mode,
+                                           currentScreen: .builtin, builtinAvailable: true))
+            XCTAssertFalse(shouldIntercept(.brightnessUp, targetAttached: false, syncActive: true,
+                                           targetMode: mode, currentScreen: .builtin, builtinAvailable: true))
+        }
 
         XCTAssertTrue(shouldIntercept(.volumeUp))
         XCTAssertFalse(shouldIntercept(.volumeUp, audioMatches: false))
@@ -165,6 +207,10 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertNil(MediaKeyKind(rawValue: 16)) // NX_KEYTYPE_PLAY
 
         XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: true))
+        XCTAssertTrue(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: true,
+                                                        builtinAvailable: true))
+        XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: false,
+                                                         builtinAvailable: true))
         XCTAssertTrue(BrightnessKeyRouting.shouldHandle(syncEnabled: false, focusAllowed: true))
         XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: false, focusAllowed: false))
     }
@@ -222,7 +268,7 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
     }
 
     @MainActor
-    func testIndependentModeBrightnessKeyRoutingExcludesBuiltinScreen() {
+    func testFollowMouseBrightnessRoutingAcrossScreens() {
         // 鼠标在小米外接屏 -> 拦截并路由给外接屏
         let onExternal = InputCoordinator.isMouseOnTargetMonitor(
             screenDisplayID: 2,
@@ -232,17 +278,33 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
             keywords: ["Mi Monitor"]
         )
         XCTAssertTrue(onExternal)
-        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: false, mouseOnMonitor: onExternal))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: false, currentScreen: .externalTarget))
 
-        // 鼠标在内建屏 -> 即使 keywords 为空也严格放行给 macOS，避免与系统原生亮度控制冲突
-        let onBuiltin = InputCoordinator.isMouseOnTargetMonitor(
+        let screens = InputCoordinator.brightnessTargetScreen(
             screenDisplayID: 1,
             isBuiltin: true,
             screenName: "Built-in Retina Display",
             targetDisplayID: 2,
-            keywords: []
-        )
-        XCTAssertFalse(onBuiltin)
-        XCTAssertFalse(shouldIntercept(.brightnessUp, syncActive: false, mouseOnMonitor: onBuiltin))
+            keywords: ["Mi Monitor"])
+        XCTAssertEqual(screens, .builtin)
+        XCTAssertEqual(InputCoordinator.brightnessTargetScreen(
+            screenDisplayID: 2,
+            isBuiltin: false,
+            screenName: "Mi Monitor",
+            targetDisplayID: 2,
+            keywords: ["Mi Monitor"]), .externalTarget)
+        XCTAssertEqual(InputCoordinator.brightnessTargetScreen(
+            screenDisplayID: 3,
+            isBuiltin: false,
+            screenName: "Side Monitor",
+            targetDisplayID: 2,
+            keywords: ["Mi Monitor"]), .otherExternal)
+
+        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: false, currentScreen: screens,
+                                      builtinAvailable: true))
+        XCTAssertFalse(shouldIntercept(.brightnessUp, syncActive: false, currentScreen: screens,
+                                       builtinAvailable: false))
+        XCTAssertTrue(shouldIntercept(.brightnessUp, syncActive: false, targetMode: .externalOnly,
+                                      currentScreen: screens, builtinAvailable: true))
     }
 }

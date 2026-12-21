@@ -15,6 +15,7 @@ enum AppPreferenceKey {
     static let mediaVolume = "gpro.input.mediaVolume"
     static let mediaBrightnessStep = "gpro.input.mediaBrightnessStep"
     static let mediaVolumeStep = "gpro.input.mediaVolumeStep"
+    static let mediaBrightnessTargetMode = "gpro.input.mediaBrightnessTargetMode"
 
     // MARK: - 显式控件绑定（不继承已废弃的 gpro.rules.* 隐式记忆）
     static let synchronizeVRRSwitches = "gpro.binding.synchronizeVRRSwitches"

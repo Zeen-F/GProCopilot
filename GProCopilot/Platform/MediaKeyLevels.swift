@@ -1,5 +1,27 @@
 import Foundation
 
+/// 亮度媒体键的作用屏幕路由模式。
+enum BrightnessKeyTargetMode: String, CaseIterable, Identifiable {
+    case followMouse
+    case externalOnly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .followMouse: return "跟随鼠标"
+        case .externalOnly: return "仅外接显示器"
+        }
+    }
+}
+
+/// 鼠标当前所在屏幕相对目标显示器的分类。
+enum BrightnessTargetScreen: Equatable {
+    case builtin
+    case externalTarget
+    case otherExternal
+}
+
 /// 媒体键步长：对齐 macOS 原生 16 档刻度。
 ///
 /// 系统音量条就是 16 格，每按一次走一格。直接用固定百分比步长会走不完
@@ -40,6 +62,25 @@ enum MediaKeyLevels {
     /// 背光 HUD 图标：内建屏与外接屏使用不同符号。
     static func backlightSymbol(isBuiltin: Bool) -> String {
         isBuiltin ? "laptopcomputer" : "display"
+    }
+
+    /// 内建屏 0...1 亮度换算为 1...100 的整数百分比（最低 1%）。
+    static func builtinPercent(from normalized: Double) -> Int {
+        let clamped = min(max(normalized, 0), 1)
+        return min(max(Int((clamped * 100.0).rounded()), 1), 100)
+    }
+
+    /// 内建屏按步长后的目标百分比，范围夹紧到 1...100。
+    static func builtinTarget(currentNormalized: Double,
+                              direction: Int,
+                              customStep: Int = 0) -> Int {
+        let current = builtinPercent(from: currentNormalized)
+        return target(current: current, direction: direction, range: 1...100, customStep: customStep)
+    }
+
+    /// 内建屏百分比换算为 DisplayServices 使用的归一化值，最低 0.01 防止熄灭。
+    static func builtinNormalized(forPercent percent: Int) -> Double {
+        Double(min(max(percent, 1), 100)) / 100.0
     }
 
     /// 音量 HUD 与静音切换共用四级符号。

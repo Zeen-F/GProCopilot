@@ -40,9 +40,19 @@ final class InputCoordinator: ObservableObject {
         }
     }
 
+    @Published var mediaBrightnessTargetMode: BrightnessKeyTargetMode {
+        didSet {
+            defaults.set(mediaBrightnessTargetMode.rawValue,
+                         forKey: AppPreferenceKey.mediaBrightnessTargetMode)
+        }
+    }
+
     var onLog: ((LogLevel, String) -> Void)?
     var showHUD: (String, String, String) -> Void = {
         TopCapsuleHUD.shared.showStatus(symbol: $0, title: $1, value: $2)
+    }
+    var showLevelHUD: (String, String, Double, String) -> Void = {
+        TopCapsuleHUD.shared.showLevel(symbol: $0, title: $1, fraction: $2, valueText: $3)
     }
     /// 自动匹配关键字（EDID 产品名 + 已识别机型名 + 注册表产品名）。
     /// 为空表示不做设备过滤，只保留连接/挂载判断。
@@ -53,6 +63,9 @@ final class InputCoordinator: ObservableObject {
     /// 目标显示器是否通过线缆挂载到本机；媒体键只在挂载时接管，避免误控其他外接屏。
     var isTargetAttachedProvider: (@MainActor () -> Bool)?
     var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
+    var isBuiltinBrightnessAvailableProvider: (@MainActor () -> Bool)?
+    var currentBuiltinBrightnessProvider: (@MainActor () -> Double?)?
+    var setBuiltinBrightnessProvider: (@MainActor (Double) -> Bool)?
     var onUserBacklightAdjusted: ((Int) -> Void)?
 
     private let pipeline: ControlPipeline
@@ -79,6 +92,9 @@ final class InputCoordinator: ObservableObject {
             defaults.integer(forKey: AppPreferenceKey.mediaBrightnessStep))
         self.mediaVolumeStep = Self.normalizedStep(
             defaults.integer(forKey: AppPreferenceKey.mediaVolumeStep))
+        self.mediaBrightnessTargetMode = BrightnessKeyTargetMode(
+            rawValue: defaults.string(forKey: AppPreferenceKey.mediaBrightnessTargetMode) ?? "")
+            ?? .followMouse
 
         wireInputHandlers()
     }
@@ -92,8 +108,7 @@ final class InputCoordinator: ObservableObject {
 
     /// 是否至少开启了一项需要 `CGEventTap` 接管的媒体键功能。
     var requiresMediaKeyPermission: Bool {
-        let brightnessFollowOwnsKeys = isBrightnessSyncActiveProvider?() ?? false
-        return (mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys) || mediaVolumeKeysEnabled
+        mediaBrightnessKeysEnabled || mediaVolumeKeysEnabled
     }
 
     /// 媒体键接管已开启但缺少权限时展示权限横幅。
@@ -173,8 +188,7 @@ final class InputCoordinator: ObservableObject {
 
     private func applyMediaKeyTap() {
         var enabledKeys: Set<MediaKeyKind> = []
-        let brightnessFollowOwnsKeys = isBrightnessSyncActiveProvider?() ?? false
-        if mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys {
+        if mediaBrightnessKeysEnabled {
             enabledKeys.insert(.brightnessUp)
             enabledKeys.insert(.brightnessDown)
         }
@@ -216,36 +230,57 @@ final class InputCoordinator: ObservableObject {
         }
     }
 
-    private func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
-        MediaKeyInterception.shouldHandle(
+    func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
+        let isBrightness = kind.isBrightness
+        return MediaKeyInterception.shouldHandle(
             kind: kind,
             canControl: canControlProvider?() ?? false,
             targetAttached: isTargetAttachedProvider?() ?? true,
             brightnessKeysEnabled: mediaBrightnessKeysEnabled,
             volumeKeysEnabled: mediaVolumeKeysEnabled,
             brightnessSyncActive: isBrightnessSyncActiveProvider?() ?? false,
-            mouseOnTargetMonitor: isMouseOnTargetMonitor(),
+            targetMode: mediaBrightnessTargetMode,
+            currentScreen: isBrightness ? currentBrightnessScreen() : .externalTarget,
+            builtinAvailable: isBrightness
+                ? (isBuiltinBrightnessAvailableProvider?() ?? false)
+                : false,
             audioOutputMatches: isAudioOutputTargetMonitor())
     }
 
-    /// 鼠标所在屏幕是不是目标外接显示器（严格排除内建屏，避免与系统原生亮度控制冲突）。
-    private func isMouseOnTargetMonitor() -> Bool {
+    /// 鼠标所在屏幕相对目标显示器的分类，严格区分内建屏、目标外接屏与其他外接屏。
+    private func currentBrightnessScreen() -> BrightnessTargetScreen {
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
-            return false
+            return .otherExternal
         }
         let keywords = autoMatchKeywordsProvider?() ?? []
         let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
             .map { CGDirectDisplayID($0.uint32Value) } ?? 0
         let isBuiltin = screenID != 0 && CGDisplayIsBuiltin(screenID) != 0
         let targetID = DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
-        return Self.isMouseOnTargetMonitor(
+        return Self.brightnessTargetScreen(
             screenDisplayID: screenID,
             isBuiltin: isBuiltin,
             screenName: screen.localizedName,
             targetDisplayID: targetID,
-            keywords: keywords
-        )
+            keywords: keywords)
+    }
+
+    static func brightnessTargetScreen(screenDisplayID: CGDirectDisplayID,
+                                       isBuiltin: Bool,
+                                       screenName: String?,
+                                       targetDisplayID: CGDirectDisplayID?,
+                                       keywords: [String]) -> BrightnessTargetScreen {
+        if isBuiltin { return .builtin }
+        if isMouseOnTargetMonitor(
+            screenDisplayID: screenDisplayID,
+            isBuiltin: false,
+            screenName: screenName,
+            targetDisplayID: targetDisplayID,
+            keywords: keywords) {
+            return .externalTarget
+        }
+        return .otherExternal
     }
 
     static func isMouseOnTargetMonitor(screenDisplayID: CGDirectDisplayID,
@@ -276,15 +311,32 @@ final class InputCoordinator: ObservableObject {
 
         switch kind {
         case .brightnessUp:
-            adjustBacklightByMediaKey(direction: 1, current: snap.backlight ?? 50)
+            handleBrightnessMediaKey(direction: 1, snapshot: snap)
         case .brightnessDown:
-            adjustBacklightByMediaKey(direction: -1, current: snap.backlight ?? 50)
+            handleBrightnessMediaKey(direction: -1, snapshot: snap)
         case .volumeUp:
             adjustVolumeByMediaKey(direction: 1, current: snap.volume ?? 50)
         case .volumeDown:
             adjustVolumeByMediaKey(direction: -1, current: snap.volume ?? 50)
         case .mute:
             toggleMuteByMediaKey(currentMuted: snap.muted ?? false, currentVolume: snap.volume ?? 50)
+        }
+    }
+
+    private func handleBrightnessMediaKey(direction: Int, snapshot: MonitorSnapshot) {
+        let target = BrightnessKeyRouting.target(
+            syncEnabled: isBrightnessSyncActiveProvider?() ?? false,
+            focusAllowed: mediaBrightnessKeysEnabled,
+            targetMode: mediaBrightnessTargetMode,
+            currentScreen: currentBrightnessScreen(),
+            builtinAvailable: isBuiltinBrightnessAvailableProvider?() ?? false)
+        switch target {
+        case .externalTarget:
+            adjustBacklightByMediaKey(direction: direction, current: snapshot.backlight ?? 50)
+        case .builtin:
+            adjustBuiltinBrightnessByMediaKey(direction: direction)
+        case .otherExternal, .none:
+            break
         }
     }
 
@@ -327,32 +379,40 @@ final class InputCoordinator: ObservableObject {
     private func adjustBacklightByMediaKey(direction: Int, current: Int) {
         let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100,
                                            customStep: mediaBrightnessStep)
-        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.backlightSymbol(isBuiltin: false), title: "背光",
-                                       fraction: MediaKeyLevels.fraction(target),
-                                       valueText: "\(target)%")
+        showLevelHUD(MediaKeyLevels.backlightSymbol(isBuiltin: false), "背光",
+                     MediaKeyLevels.fraction(target), "\(target)%")
         onUserBacklightAdjusted?(target)
         performWrite { [self] in
             try await pipeline.setBacklight(target, rampDurationMs: 220, debounceMs: 40, userInitiated: true)
         }
     }
 
+    /// 内建屏背光：同样按 1...100 步进，写入归一化值且不触发外接背光校准。
+    private func adjustBuiltinBrightnessByMediaKey(direction: Int) {
+        guard let current = currentBuiltinBrightnessProvider?() else { return }
+        let target = MediaKeyLevels.builtinTarget(currentNormalized: current,
+                                                  direction: direction,
+                                                  customStep: mediaBrightnessStep)
+        let normalized = MediaKeyLevels.builtinNormalized(forPercent: target)
+        guard setBuiltinBrightnessProvider?(normalized) == true else { return }
+        showLevelHUD(MediaKeyLevels.backlightSymbol(isBuiltin: true), "内建屏幕亮度",
+                     MediaKeyLevels.fraction(target), "\(target)%")
+    }
+
     /// 音量：16 档刻度，0% 与 100% 各占一格端点。
     private func adjustVolumeByMediaKey(direction: Int, current: Int) {
         let target = MediaKeyLevels.target(current: current, direction: direction, range: 0...100,
                                            customStep: mediaVolumeStep)
-        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.volumeSymbol(value: target, muted: false),
-                                       title: "音量",
-                                       fraction: MediaKeyLevels.fraction(target),
-                                       valueText: "\(target)%")
+        showLevelHUD(MediaKeyLevels.volumeSymbol(value: target, muted: false), "音量",
+                     MediaKeyLevels.fraction(target), "\(target)%")
         performWrite { [self] in try await pipeline.setVolume(target, debounceMs: 40) }
     }
 
     private func toggleMuteByMediaKey(currentMuted: Bool, currentVolume: Int) {
         let next = !currentMuted
-        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next),
-                                       title: "静音",
-                                       fraction: next ? 0 : MediaKeyLevels.fraction(currentVolume),
-                                       valueText: next ? "静音" : "\(currentVolume)%")
+        showLevelHUD(MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next), "静音",
+                     next ? 0 : MediaKeyLevels.fraction(currentVolume),
+                     next ? "静音" : "\(currentVolume)%")
         performWrite { [self] in try await pipeline.setMuted(next) }
     }
 

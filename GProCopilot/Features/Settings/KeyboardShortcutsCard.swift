@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 private let mediaKeyRowIndent: CGFloat = 25
+private let mediaKeyTargetRowHeight: CGFloat = 36
 private let mediaKeyStepRowHeight: CGFloat = 34
 
 /// 媒体键接管开关与自定义快捷键列表。
@@ -43,21 +44,17 @@ struct KeyboardShortcutsCard: View {
                                       withAnimation(AppAnimation.disclosure) {
                                           state.mediaBrightnessKeysEnabled = newValue
                                       }
-                                  }),
-                              isEnabled: !state.brightness.isActive)
+                                  }))
 
-                if state.brightness.isActive {
-                    Text("已由内建屏亮度跟随接管")
-                        .font(AppTypography.helper)
-                        .foregroundStyle(AppColors.tertiaryText)
-                        .padding(.top, AppSpacing.xs)
-                        .padding(.leading, mediaKeyRowIndent)
-                }
-
-                stepContainer(isExpanded: state.mediaBrightnessKeysEnabled) {
-                    MediaKeyStepRow(subject: "背光",
-                                    step: $state.mediaBrightnessStep,
-                                    isExpanded: state.mediaBrightnessKeysEnabled)
+                stepContainer(isExpanded: state.mediaBrightnessKeysEnabled,
+                              height: mediaKeyTargetRowHeight + mediaKeyStepRowHeight) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        MediaKeyTargetRow(mode: $state.mediaBrightnessTargetMode,
+                                          isEnabled: !state.brightness.isActive)
+                        MediaKeyStepRow(subject: "背光",
+                                        step: $state.mediaBrightnessStep,
+                                        isExpanded: state.mediaBrightnessKeysEnabled)
+                    }
                 }
             }
 
@@ -72,7 +69,7 @@ struct KeyboardShortcutsCard: View {
                                       }
                                   }))
 
-                stepContainer(isExpanded: state.mediaVolumeKeysEnabled) {
+                stepContainer(isExpanded: state.mediaVolumeKeysEnabled, height: mediaKeyStepRowHeight) {
                     MediaKeyStepRow(subject: "音量",
                                     step: $state.mediaVolumeStep,
                                     isExpanded: state.mediaVolumeKeysEnabled)
@@ -82,9 +79,11 @@ struct KeyboardShortcutsCard: View {
     }
 
     private func stepContainer<Content: View>(isExpanded: Bool,
+                                              height: CGFloat,
                                               @ViewBuilder content: () -> Content) -> some View {
         content()
-            .frame(height: isExpanded ? mediaKeyStepRowHeight : 0, alignment: .top)
+            .frame(height: height, alignment: .top)
+            .frame(height: isExpanded ? height : 0, alignment: .top)
             .clipped()
             .opacity(isExpanded ? 1 : 0)
             .disabled(!isExpanded)
@@ -166,6 +165,33 @@ struct KeyboardShortcutsCard: View {
         .buttonStyle(.plain)
         .fixedSize()
         .help("删除快捷键")
+    }
+}
+
+private struct MediaKeyTargetRow: View {
+    @Binding var mode: BrightnessKeyTargetMode
+    let isEnabled: Bool
+
+    var body: some View {
+        HStack(spacing: AppSpacing.xs) {
+            Text("作用屏幕")
+                .font(AppTypography.helper)
+                .foregroundStyle(AppColors.secondaryText)
+            Spacer(minLength: AppSpacing.xs)
+            ControlMenuPicker(options: BrightnessKeyTargetMode.allCases.map {
+                LabeledOption(label: $0.label, value: $0)
+            },
+                              selection: $mode,
+                              isEnabled: isEnabled,
+                              accessibilityLabel: "作用屏幕",
+                              accessibilityValue: mode.label)
+        }
+        .padding(.leading, mediaKeyRowIndent)
+        .padding(.top, AppSpacing.xs)
+        .frame(height: mediaKeyTargetRowHeight, alignment: .bottom)
+        .opacity(isEnabled ? 1 : 0.55)
+        .help(isEnabled ? "选择亮度键作用的屏幕"
+                        : "亮度跟随开启时由内建屏幕统一控制并同步外接屏")
     }
 }
 

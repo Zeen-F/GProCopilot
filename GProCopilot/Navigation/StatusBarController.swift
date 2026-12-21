@@ -45,16 +45,22 @@ final class StatusBarController: NSObject {
         logger.log(.info, module: "StatusBar", "状态栏图标已安装")
     }
 
-    /// 返回本屏可见图标的屏幕坐标；多屏或隐藏菜单栏时让 HUD 回退到右上角。
+    /// 返回状态栏图标在目标屏的坐标；跨屏时按右侧偏移投影到目标屏，隐藏菜单栏或无法定位时回退右上角。
     func statusItemFrame(on targetScreen: NSScreen) -> NSRect? {
         guard let window = statusItem?.button?.window, window.isVisible else { return nil }
-        guard let target = Self.displayNumber(of: targetScreen),
-              let current = window.screen.flatMap(Self.displayNumber(of:)),
-              target == current else { return nil }
         let frame = window.frame
-        guard frame.width > 0, frame.height > 0,
-              targetScreen.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
-        return frame
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        guard let target = Self.displayNumber(of: targetScreen),
+              let current = window.screen.flatMap(Self.displayNumber(of:)) else { return nil }
+        if target == current {
+            guard targetScreen.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+            return frame
+        }
+        guard let hostScreen = window.screen else { return nil }
+        return TopCapsuleHUD.Layout.projectedIconFrame(
+            itemFrame: frame,
+            hostScreenFrame: hostScreen.frame,
+            targetScreenFrame: targetScreen.frame)
     }
 
     // MARK: - 面板

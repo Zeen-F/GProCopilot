@@ -171,11 +171,174 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(normalized.mediaVolumeStep, 0)
     }
 
+    func testMediaBrightnessTargetModePersistsAndDefaultsToFollowMouse() {
+        let d = defaults()
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        var coord = InputCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertEqual(coord.mediaBrightnessTargetMode, .followMouse)
+
+        coord.mediaBrightnessTargetMode = .externalOnly
+        XCTAssertEqual(d.string(forKey: AppPreferenceKey.mediaBrightnessTargetMode), "externalOnly")
+        coord = InputCoordinator(pipeline: pipeline, defaults: d)
+        XCTAssertEqual(coord.mediaBrightnessTargetMode, .externalOnly)
+
+        d.set("garbage", forKey: AppPreferenceKey.mediaBrightnessTargetMode)
+        XCTAssertEqual(InputCoordinator(pipeline: pipeline, defaults: d).mediaBrightnessTargetMode,
+                       .followMouse)
+    }
+
+    func testSyncEnabledBrightnessKeyWritesBuiltinWithUnifiedHUD() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaBrightnessStep = 5
+        coord.canControlProvider = { true }
+        coord.isBrightnessSyncActiveProvider = { true }
+        coord.isBuiltinBrightnessAvailableProvider = { true }
+        var current = 0.50
+        coord.currentBuiltinBrightnessProvider = { current }
+        var written: [Double] = []
+        coord.setBuiltinBrightnessProvider = { value in
+            written.append(value)
+            current = value
+            return true
+        }
+        var adjusted: [Int] = []
+        coord.onUserBacklightAdjusted = { adjusted.append($0) }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.brightnessUp)
+
+        XCTAssertEqual(written.count, 1)
+        XCTAssertEqual(written.first ?? -1, 0.55, accuracy: 0.0001)
+        XCTAssertEqual(hud.count, 1)
+        XCTAssertEqual(hud.first?.0, "laptopcomputer")
+        XCTAssertEqual(hud.first?.1, "内建屏幕亮度")
+        XCTAssertEqual(hud.first?.2 ?? -1, 0.55, accuracy: 0.0001)
+        XCTAssertEqual(hud.first?.3, "55%")
+        XCTAssertTrue(adjusted.isEmpty, "内建屏路径不得触发外接背光校准回调")
+    }
+
+    func testBuiltinBrightnessMediaKeyClampsToMinimum() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.canControlProvider = { true }
+        coord.isBrightnessSyncActiveProvider = { true }
+        coord.isBuiltinBrightnessAvailableProvider = { true }
+        coord.currentBuiltinBrightnessProvider = { 0.0 }
+        var written: [Double] = []
+        coord.setBuiltinBrightnessProvider = { value in written.append(value); return true }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.brightnessDown)
+
+        XCTAssertEqual(written.count, 1)
+        XCTAssertEqual(written.first ?? -1, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(hud.first?.3, "1%")
+    }
+
+    func testBuiltinBrightnessMediaKeySkipsHUDWhenReadMissingOrWriteFails() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.canControlProvider = { true }
+        coord.isBrightnessSyncActiveProvider = { true }
+        coord.isBuiltinBrightnessAvailableProvider = { true }
+        var written: [Double] = []
+        coord.setBuiltinBrightnessProvider = { value in written.append(value); return true }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        coord.currentBuiltinBrightnessProvider = { nil }
+        await coord.handleMediaKeyTrigger(.brightnessUp)
+        XCTAssertTrue(written.isEmpty)
+        XCTAssertTrue(hud.isEmpty)
+
+        coord.currentBuiltinBrightnessProvider = { 0.5 }
+        coord.setBuiltinBrightnessProvider = { _ in false }
+        await coord.handleMediaKeyTrigger(.brightnessUp)
+        XCTAssertTrue(hud.isEmpty, "写入失败时不得显示新亮度 HUD")
+    }
+
+    func testVolumeAndMuteInterceptionDoNotProbeBuiltinBrightness() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaVolumeKeysEnabled = true
+        coord.canControlProvider = { true }
+        coord.isBrightnessSyncActiveProvider = { false }
+        var probes = 0
+        coord.isBuiltinBrightnessAvailableProvider = { probes += 1; return true }
+
+        _ = coord.shouldInterceptMediaKey(.volumeUp)
+        _ = coord.shouldInterceptMediaKey(.mute)
+        XCTAssertEqual(probes, 0)
+
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaBrightnessTargetMode = .externalOnly
+        _ = coord.shouldInterceptMediaKey(.brightnessUp)
+        XCTAssertEqual(probes, 1)
+    }
+
+    func testExternalOnlyBrightnessKeyUsesExternalTargetAndHUD() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaBrightnessStep = 5
+        coord.mediaBrightnessTargetMode = .externalOnly
+        coord.canControlProvider = { true }
+        coord.isBrightnessSyncActiveProvider = { false }
+        coord.isBuiltinBrightnessAvailableProvider = { true }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.backlight = 40
+        coord.snapshotProvider = { snapshot }
+        var adjusted: [Int] = []
+        coord.onUserBacklightAdjusted = { adjusted.append($0) }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.brightnessUp)
+
+        XCTAssertEqual(adjusted, [45])
+        XCTAssertEqual(hud.count, 1)
+        XCTAssertEqual(hud.first?.0, "display")
+        XCTAssertEqual(hud.first?.1, "背光")
+        XCTAssertEqual(hud.first?.3, "45%")
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            let writes = await session.writes
+            if writes.contains(where: { $0 == "backlight=45" || $0 == "ramp=45" }) { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let writes = await session.writes
+        XCTAssertTrue(writes.contains { $0 == "backlight=45" || $0 == "ramp=45" }, "\(writes)")
+    }
+
+    func testMediaKeyPermissionRequiredWhenOnlyFollowModeBrightnessEnabled() {
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.isBrightnessSyncActiveProvider = { true }
+        XCTAssertTrue(coord.requiresMediaKeyPermission)
+    }
+
     func testMediaKeyTriggerUsesCustomSteps() async {
         let session = RecordingMonitorSession()
         await session.setConnected()
         let pipeline = ControlPipeline(session: session)
         let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.mediaBrightnessKeysEnabled = true
+        coord.mediaBrightnessTargetMode = .externalOnly
         coord.mediaBrightnessStep = 5
         coord.mediaVolumeStep = 10
         coord.canControlProvider = { true }

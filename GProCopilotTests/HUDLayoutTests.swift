@@ -53,6 +53,26 @@ final class HUDLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(origin.x, narrow.minX)
     }
 
+    func testCrossScreenIconProjectsRightOffsetToTargetScreen() {
+        let host = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let target = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let icon = CGRect(x: 1280, y: 960, width: 24, height: 24)
+        let projected = TopCapsuleHUD.Layout.projectedIconFrame(
+            itemFrame: icon, hostScreenFrame: host, targetScreenFrame: target)
+        guard let projected else { return XCTFail("投影不应失败") }
+        XCTAssertEqual(projected.width, icon.width)
+        XCTAssertEqual(projected.height, icon.height)
+        XCTAssertEqual(projected.maxX, target.maxX - (host.maxX - icon.maxX))
+        XCTAssertEqual(projected.maxY, target.maxY)
+
+        let origin = TopCapsuleHUD.Layout.origin(panelSize: panel, visibleFrame: target,
+                                                 iconFrame: projected)
+        XCTAssertEqual(origin.x, projected.midX - panel.width / 2)
+        XCTAssertEqual(origin.y, target.maxY - panel.height - 8)
+        XCTAssertNil(TopCapsuleHUD.Layout.projectedIconFrame(
+            itemFrame: .zero, hostScreenFrame: host, targetScreenFrame: target))
+    }
+
     func testTargetScreenPrefersMouseLocation() {
         let frames = [CGRect(x: 0, y: 0, width: 1512, height: 982),
                       CGRect(x: 1512, y: 0, width: 1920, height: 1080)]

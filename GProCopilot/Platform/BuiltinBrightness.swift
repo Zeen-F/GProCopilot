@@ -112,6 +112,7 @@ final class BuiltinBrightness {
     private let isAsleep: (CGDirectDisplayID) -> Bool
     private let nowNs: @Sendable () -> UInt64
     private let customSleepNs: (@Sendable (UInt64) async -> Void)?
+    private let activeDisplayProvider: (CGDirectDisplayID) -> Bool
     private(set) var displayID: CGDirectDisplayID?
 
     private let vsyncState = VSyncRampState()
@@ -119,6 +120,7 @@ final class BuiltinBrightness {
     private var displayLinkTarget: DisplayLinkTarget?
     private var fallbackTimer: DispatchSourceTimer?
     private var observerToken: UnsafeMutableRawPointer?
+    private var registeredDisplayID: CGDirectDisplayID?
 
     @MainActor private var rampTask: Task<Void, Never>?
     @MainActor private(set) var isRamping = false
@@ -132,7 +134,8 @@ final class BuiltinBrightness {
          displayID: CGDirectDisplayID?,
          isAsleep: @escaping (CGDirectDisplayID) -> Bool,
          nowNs: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-         sleepNs: (@Sendable (UInt64) async -> Void)? = nil) {
+         sleepNs: (@Sendable (UInt64) async -> Void)? = nil,
+         activeDisplayProvider: ((CGDirectDisplayID) -> Bool)? = nil) {
         self.getBrightness = getBrightness
         self.setBrightness = setBrightness
         self.registerNotification = registerNotification
@@ -141,6 +144,7 @@ final class BuiltinBrightness {
         self.isAsleep = isAsleep
         self.nowNs = nowNs
         self.customSleepNs = sleepNs
+        self.activeDisplayProvider = activeDisplayProvider ?? { Self.isDisplayActive($0) }
     }
 
     convenience init() {
@@ -158,6 +162,25 @@ final class BuiltinBrightness {
     }
 
     var isAvailable: Bool { getBrightness != nil && displayID != nil }
+    var isWritable: Bool { setBrightness != nil && displayID != nil }
+
+    /// 合盖启动后开盖或活动显示器变化时重新探测内建屏，避免 displayID 长期为空。
+    @discardableResult
+    func refreshDisplayIfNeeded() -> Bool {
+        if let displayID, activeDisplayProvider(displayID) {
+            return true
+        }
+        displayID = Self.findBuiltinDisplay()
+        return displayID != nil
+    }
+
+    private static func isDisplayActive(_ displayID: CGDirectDisplayID) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains(displayID)
+    }
 
     func current() -> Double? {
         guard let getBrightness, let displayID else { return nil }
@@ -194,15 +217,17 @@ final class BuiltinBrightness {
             return false
         }
         observerToken = ptr
+        registeredDisplayID = displayID
         return true
     }
 
     func stopBrightnessObserver() {
         guard let ptr = observerToken else { return }
         observerToken = nil
-        if let unregisterNotification, let displayID {
-            _ = unregisterNotification(displayID, ptr)
+        if let unregisterNotification, let registeredDisplayID {
+            _ = unregisterNotification(registeredDisplayID, ptr)
         }
+        registeredDisplayID = nil
         BrightnessObserverRegistry.shared.remove(ptr)
     }
 

@@ -20,6 +20,17 @@ final class TopCapsuleHUD {
             frames.firstIndex { $0.contains(point) }
         }
 
+        /// 跨屏投影状态栏图标：保持距宿主屏右边缘的距离，并贴齐目标屏顶部。
+        static func projectedIconFrame(itemFrame: CGRect,
+                                       hostScreenFrame: CGRect,
+                                       targetScreenFrame: CGRect) -> CGRect? {
+            guard itemFrame.width > 0, itemFrame.height > 0 else { return nil }
+            let rightOffset = hostScreenFrame.maxX - itemFrame.maxX
+            let x = targetScreenFrame.maxX - rightOffset - itemFrame.width
+            let y = targetScreenFrame.maxY - itemFrame.height
+            return CGRect(x: x, y: y, width: itemFrame.width, height: itemFrame.height)
+        }
+
         static func origin(panelSize: CGSize, visibleFrame: CGRect, iconFrame: CGRect?) -> CGPoint {
             let y = visibleFrame.maxY - panelSize.height - topInset
             let leading = visibleFrame.minX + edgeInset
@@ -35,7 +46,7 @@ final class TopCapsuleHUD {
         }
     }
 
-    /// 由 `StatusBarController` 注入：返回本屏状态栏图标坐标，不可见或跨屏时返回 nil。
+    /// 由 `StatusBarController` 注入：返回状态栏图标在目标屏的坐标，不可见时返回 nil。
     var statusItemFrameProvider: ((NSScreen) -> NSRect?)?
 
     private let content = TopCapsuleHUDContent()
