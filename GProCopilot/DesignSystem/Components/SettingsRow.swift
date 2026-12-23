@@ -4,8 +4,36 @@ struct SettingsRow<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     var systemImage: String? = nil
+    private var customIcon: AnyView? = nil
     var vertical: Bool = false
-    @ViewBuilder var content: Content
+    var content: Content
+
+    init(title: String,
+         subtitle: String? = nil,
+         systemImage: String? = nil,
+         vertical: Bool = false,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.customIcon = nil
+        self.vertical = vertical
+        self.content = content()
+    }
+
+    /// 自定义图标重载：用于需要在设置行左侧展示组合图标或随状态变化图标的场景。
+    init<Icon: View>(title: String,
+                     subtitle: String? = nil,
+                     vertical: Bool = false,
+                     @ViewBuilder icon: () -> Icon,
+                     @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = nil
+        self.customIcon = AnyView(icon())
+        self.vertical = vertical
+        self.content = content()
+    }
 
     var body: some View {
         if vertical {
@@ -26,7 +54,10 @@ struct SettingsRow<Content: View>: View {
 
     private var label: some View {
         HStack(spacing: AppSpacing.xs) {
-            if let systemImage {
+            if let customIcon {
+                customIcon
+                    .frame(width: 18, height: 18)
+            } else if let systemImage {
                 Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(AppColors.secondaryText)

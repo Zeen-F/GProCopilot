@@ -1214,6 +1214,29 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(report.contains(NSHomeDirectory()))
     }
 
+    func testLogExportSnapshotIncludesMediaKeyCaptureModeAndBackendStatus() throws {
+        let suite = "AppStateTests.MediaKeyLog.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(MediaKeyCaptureMode.limitedAccess.rawValue,
+                     forKey: AppPreferenceKey.mediaKeyCaptureMode)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let state = AppState(session: RecordingMonitorSession(), defaults: defaults,
+                             isMonitorAttached: { true },
+                             logger: AppLogger(directory: directory))
+
+        let snapshot = state.makeLogExportSnapshot()
+        XCTAssertEqual(snapshot.mediaKeyCaptureMode, "limitedAccess")
+        XCTAssertTrue(snapshot.mediaKeyBackendStatus.contains("limitedAccessHID"),
+                      snapshot.mediaKeyBackendStatus)
+        let report = LogExportBuilder.build(snapshot: snapshot, runtimeLog: "")
+        XCTAssertTrue(report.contains("captureMode=limitedAccess"), report)
+        XCTAssertTrue(report.contains("backend=limitedAccessHID"), report)
+    }
+
 }
 
 private final class ExportDismissSleepController: @unchecked Sendable {

@@ -74,8 +74,8 @@ struct MediaKeyPermissionGuide: Equatable {
     }
 }
 
-/// 按需创建 `CGEventTap`，拦截亮度、音量与静音媒体键。
-final class MediaKeyTap {
+/// Full Access 后端：按需创建 `CGEventTap`，拦截亮度、音量与静音媒体键。
+final class FullAccessEventTapBackend: MediaKeyCaptureBackend {
     private static let auxControlButtonSubtype: Int16 = 8
     /// 仅监听 `NX_SYSDEFINED`（类型 14）；不订阅 `keyDown`，避免普通打字事件进入回调。
     static let eventMask = CGEventMask(1) << mediaKeySystemDefinedEventType
@@ -86,7 +86,9 @@ final class MediaKeyTap {
 
     var shouldHandle: ((MediaKeyKind) -> Bool)?
     var onTrigger: ((MediaKeyKind) -> Void)?
-    var onTapDisabled: (() -> Void)?
+    var onAvailabilityChanged: (() -> Void)?
+
+    private var isSuspended = false
 
     deinit {
         stop()
@@ -99,10 +101,42 @@ final class MediaKeyTap {
     func configure(enabledKeys: Set<MediaKeyKind>) -> Bool {
         self.enabledKeys = enabledKeys
         guard !enabledKeys.isEmpty else {
-            stop()
+            stopRunningTap()
             return true
         }
         return start()
+    }
+
+    // MARK: - MediaKeyCaptureBackend
+
+    func apply(plan: MediaKeyCapturePlan) {
+        enabledKeys = plan.keys
+        if isSuspended {
+            stopRunningTap()
+            return
+        }
+        guard !enabledKeys.isEmpty else {
+            stopRunningTap()
+            return
+        }
+        _ = start()
+    }
+
+    func stop() {
+        enabledKeys = []
+        isSuspended = false
+        stopRunningTap()
+    }
+
+    func suspendForSystemLock() {
+        isSuspended = true
+        stopRunningTap()
+    }
+
+    func resumeAfterSystemUnlock() {
+        isSuspended = false
+        guard !enabledKeys.isEmpty else { return }
+        _ = start()
     }
 
     @discardableResult
@@ -123,7 +157,7 @@ final class MediaKeyTap {
                     if let tap = receiver.eventTap {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
-                    receiver.onTapDisabled?()
+                    receiver.onAvailabilityChanged?()
                     return Unmanaged.passUnretained(event)
                 }
 
@@ -146,7 +180,7 @@ final class MediaKeyTap {
         return true
     }
 
-    func stop() {
+    private func stopRunningTap() {
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
         }
@@ -224,3 +258,6 @@ final class MediaKeyTap {
         }
     }
 }
+
+/// 保留既有类型名，供现有调用与测试观察 Full Access 后端状态。
+typealias MediaKeyTap = FullAccessEventTapBackend

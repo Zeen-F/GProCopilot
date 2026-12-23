@@ -23,6 +23,8 @@ final class BrightnessSyncCoordinator: ObservableObject {
     var onLog: ((LogLevel, String) -> Void)?
     var hasVisibleUI: @MainActor () -> Bool = { NSApp.isActive && NSApp.windows.contains { $0.isVisible } }
     var onEnabledChanged: ((Bool) -> Void)?
+    /// 内建屏亮度可用性或同步 controller 创建/清空发生变化时触发媒体键捕获计划重算。
+    var onCaptureStateChanged: (() -> Void)?
 
     private let pipeline: ControlPipeline
     private let session: MonitorSessionProtocol
@@ -202,10 +204,17 @@ final class BrightnessSyncCoordinator: ObservableObject {
     private func handleScreenParametersChanged() {
         guard started else { return }
         let wasAvailable = builtinReader.isAvailable
+        let wasActive = isActive
         let isAvailable = builtinReader.refreshDisplayIfNeeded()
-        guard isAvailable, !wasAvailable, controller == nil else { return }
+        guard isAvailable, !wasAvailable, controller == nil else {
+            if isAvailable != wasAvailable || isActive != wasActive {
+                onCaptureStateChanged?()
+            }
+            return
+        }
         configureBrightnessObservation()
         setupControllerIfNeeded()
+        onCaptureStateChanged?()
     }
 
     private func setupControllerIfNeeded() {

@@ -103,6 +103,7 @@ final class AppState: ObservableObject {
     private var refreshAfterFlight: Set<String> = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var activationObservers: [NSObjectProtocol] = []
+    private var screenLockObservers: [NSObjectProtocol] = []
     private var hdrScreenObserver: NSObjectProtocol?
     private let attachmentOverride: (() -> Bool)?
     private var terminateObserver: NSObjectProtocol?
@@ -177,13 +178,28 @@ final class AppState: ObservableObject {
         wireCoordinators()
         wireTermination()
         wireWorkspace()
+        wireSystemLock()
         wireActivation()
         wireHDRScreenObserver()
         refreshSystemHDRState()
+        // 必须在启动接管写入新映射之前清理上次异常退出的残留；否则新写入会被误判为残留并删除。
+        reconcileStaleHIDMediaKeyMappingsIfNeeded()
         startPipelines()
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         logger.log(.info, module: "App",
                    "启动 App \(version) runId=\(logger.runId) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    }
+
+    /// 生产启动时清理上次异常退出残留的 Limited Access HID 映射；测试宿主不得触碰真实 HID。
+    private func reconcileStaleHIDMediaKeyMappingsIfNeeded() {
+        guard !AppRuntimeEnvironment.isRunningTests else { return }
+        guard defaults.data(forKey: AppPreferenceKey.mediaKeyHIDOwnedMappings) != nil else { return }
+        HIDUserKeyMapper.reconcileStaleOwnedMappings(
+            access: DynamicIOHIDUserKeyMappingAccess(),
+            defaults: defaults,
+            log: { [weak self] level, message in
+                self?.logger.log(level, module: "Input", message)
+            })
     }
 
     deinit {
@@ -195,6 +211,9 @@ final class AppState: ObservableObject {
         dismissExportTask?.cancel()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in activationObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in screenLockObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
         if let hdrScreenObserver {
             NotificationCenter.default.removeObserver(hdrScreenObserver)
         }
@@ -261,6 +280,9 @@ final class AppState: ObservableObject {
         brightness.onEnabledChanged = { [weak self] _ in
             self?.input.applyHotkeys()
         }
+        brightness.onCaptureStateChanged = { [weak self] in
+            self?.input.applyMediaKeyTap()
+        }
 
         input.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
         input.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
@@ -322,7 +344,7 @@ final class AppState: ObservableObject {
                 self.logger.log(.info, module: "App", "系统唤醒，刷新活跃页面")
                 await self.connection.handleSystemWake()
                 self.connection.refreshAttachmentState()
-                self.input.applyMediaKeyTap()
+                self.input.resumeMediaKeyCaptureAfterSystemWake()
                 self.refreshSystemHDRState()
                 self.invalidateRefreshes()
                 self.refreshActivePage()
@@ -330,8 +352,27 @@ final class AppState: ObservableObject {
         })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.input.suspendMediaKeyCaptureForSystemSleep()
                 self?.connection.handleSystemSleep()
                 self?.logger.log(.info, module: "App", "系统即将睡眠")
+            }
+        })
+    }
+
+    private func wireSystemLock() {
+        let center = DistributedNotificationCenter.default()
+        screenLockObservers.append(center.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.input.suspendMediaKeyCaptureForScreenLock()
+            }
+        })
+        screenLockObservers.append(center.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.input.resumeMediaKeyCaptureAfterScreenUnlock()
             }
         })
     }
@@ -347,6 +388,9 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     if name == NSWindow.didBecomeMainNotification {
                         guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
+                    }
+                    if name == NSApplication.didBecomeActiveNotification {
+                        self.input.reconcileScreenLockState()
                     }
                     self.refreshMediaKeyPermissionStatus()
                     self.refreshSystemHDRState()
@@ -525,6 +569,9 @@ final class AppState: ObservableObject {
 
         presets.startScheduling()
         input.applyHotkeys()
+        if !AppRuntimeEnvironment.isRunningTests {
+            input.startAudioRouteMonitoring()
+        }
 
         Task { [weak self] in
             guard let self else { return }
@@ -1273,8 +1320,10 @@ final class AppState: ObservableObject {
 
     // MARK: - 快捷键与媒体键（转发至 InputCoordinator）
 
+    var mediaKeyCaptureMode: MediaKeyCaptureMode { input.captureMode }
     var mediaKeyPermissionGranted: Bool { input.mediaKeyPermissionGranted }
     var shouldShowMediaKeyPermissionBanner: Bool { input.shouldShowMediaKeyPermissionBanner }
+    var shouldShowLimitedAccessBackendWarning: Bool { input.shouldShowLimitedAccessBackendWarning }
     var customHotkeys: [ShortcutBinding] { input.customHotkeys }
     func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws { try input.addCustomHotkey(binding) }
     func updateCustomHotkey(_ binding: ShortcutBinding) throws { try input.updateCustomHotkey(binding) }
@@ -1301,10 +1350,14 @@ final class AppState: ObservableObject {
         set { input.mediaBrightnessTargetMode = newValue }
     }
 
+    func setMediaKeyCaptureMode(_ mode: MediaKeyCaptureMode) {
+        input.setMediaKeyCaptureMode(mode)
+    }
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
         input.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
     }
     func requestMediaKeyPermission() { input.requestMediaKeyPermission() }
+    func shutdownMediaKeyCapture() { input.shutdownCaptureBackends() }
 
     // MARK: - 系统工具与日志
 

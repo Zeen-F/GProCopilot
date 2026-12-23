@@ -154,6 +154,8 @@ extension AppState {
         snapshot.canCreateEventTap = permission.canCreateEventTap
         snapshot.mediaBrightnessKeysEnabled = input.mediaBrightnessKeysEnabled
         snapshot.mediaVolumeKeysEnabled = input.mediaVolumeKeysEnabled
+        snapshot.mediaKeyCaptureMode = input.captureMode.rawValue
+        snapshot.mediaKeyBackendStatus = input.mediaKeyBackendDiagnosticStatus
         snapshot.permissionGuideBranch = MediaKeyPermissionGuide.current.requiresManualAdd
             ? "systemAndAppProtection" : "accessibility"
 

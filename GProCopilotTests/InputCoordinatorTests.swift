@@ -8,6 +8,9 @@ final class InputCoordinatorTests: XCTestCase {
         let name = "InputTests.\(UUID())"
         let value = UserDefaults(suiteName: name)!
         addTeardownBlock { value.removePersistentDomain(forName: name) }
+        // 既有完整权限行为用例按已分流用户初始化；首次分流另有专门用例。
+        value.set(MediaKeyCaptureMode.fullAccess.rawValue,
+                  forKey: AppPreferenceKey.mediaKeyCaptureMode)
         return value
     }
 

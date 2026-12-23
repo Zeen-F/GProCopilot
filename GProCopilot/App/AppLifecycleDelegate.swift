@@ -329,6 +329,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        appState?.shutdownMediaKeyCapture()
         appState?.logger.flush()
     }
 

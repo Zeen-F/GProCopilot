@@ -47,6 +47,8 @@ struct LogExportSnapshot: Equatable, Sendable {
     var canCreateEventTap: Bool = false
     var mediaBrightnessKeysEnabled: Bool = false
     var mediaVolumeKeysEnabled: Bool = false
+    var mediaKeyCaptureMode: String = ""
+    var mediaKeyBackendStatus: String = ""
     var permissionGuideBranch: String = ""
 
     var autostartStatus: String = ""
@@ -221,6 +223,10 @@ enum LogExportBuilder {
             ? "none" : snapshot.agentCapabilitySummary
         let guide = snapshot.permissionGuideBranch.isEmpty
             ? "None" : snapshot.permissionGuideBranch
+        let captureMode = snapshot.mediaKeyCaptureMode.isEmpty
+            ? "None" : snapshot.mediaKeyCaptureMode
+        let backendStatus = snapshot.mediaKeyBackendStatus.isEmpty
+            ? "None" : snapshot.mediaKeyBackendStatus
         let autostart = snapshot.autostartStatus.isEmpty ? "None" : snapshot.autostartStatus
 
         let uptime = max(0, Int(snapshot.exportedAt.timeIntervalSince(snapshot.appStartedAt)))
@@ -256,6 +262,8 @@ enum LogExportBuilder {
             + " | tapCreate=\(snapshot.canCreateEventTap)"
             + " | mediaBrightness=\(snapshot.mediaBrightnessKeysEnabled)"
             + " | mediaVolume=\(snapshot.mediaVolumeKeysEnabled)"
+            + " | captureMode=\(captureMode)"
+            + " | backend=\(backendStatus)"
             + " | guide=\(guide)"
         let preferences = "Preferences: autostart=\(autostart)"
             + " | autoUpdate=\(snapshot.autoCheckForUpdates)"

@@ -14,7 +14,10 @@ struct SettingsView: View {
 
             if state.shouldShowMediaKeyPermissionBanner {
                 permissionBanner
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if state.shouldShowLimitedAccessBackendWarning {
+                limitedAccessBackendWarning
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             OverviewPair {
@@ -30,6 +33,8 @@ struct SettingsView: View {
                 }
             }
         }
+        .animation(AppAnimation.disclosure, value: state.shouldShowMediaKeyPermissionBanner)
+        .animation(AppAnimation.disclosure, value: state.shouldShowLimitedAccessBackendWarning)
         .onAppear { state.refreshAutostartStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshAutostartStatus()
@@ -91,6 +96,19 @@ struct SettingsView: View {
                 }
             },
             actionTitle: "打开系统设置", action: { state.requestMediaKeyPermission() })
+    }
+
+    private var limitedAccessBackendWarning: some View {
+        StatusBanner(
+            title: "免权限模式后端不可用",
+            message: "HID 映射组件不可用，媒体键暂无法接管。可切换到完整权限模式重试。",
+            level: .warning,
+            actionTitle: "切换到完整权限模式",
+            action: {
+                withAnimation(AppAnimation.disclosure) {
+                    state.setMediaKeyCaptureMode(.fullAccess)
+                }
+            })
     }
 
     // MARK: - 外观与启动

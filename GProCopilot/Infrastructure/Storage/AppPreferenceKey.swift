@@ -16,6 +16,9 @@ enum AppPreferenceKey {
     static let mediaBrightnessStep = "gpro.input.mediaBrightnessStep"
     static let mediaVolumeStep = "gpro.input.mediaVolumeStep"
     static let mediaBrightnessTargetMode = "gpro.input.mediaBrightnessTargetMode"
+    static let mediaKeyCaptureMode = "gpro.input.mediaKeyCaptureMode"
+    /// 仅记录本应用写入 HID `UserKeyMapping` 的条目，用于精准卸载与崩溃自愈。
+    static let mediaKeyHIDOwnedMappings = "gpro.input.mediaKeyHIDOwnedMappings"
 
     // MARK: - 显式控件绑定（不继承已废弃的 gpro.rules.* 隐式记忆）
     static let synchronizeVRRSwitches = "gpro.binding.synchronizeVRRSwitches"

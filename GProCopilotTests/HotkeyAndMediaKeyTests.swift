@@ -104,6 +104,20 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
         XCTAssertEqual(MediaKeyLevels.target(current: 30, direction: -1, range: 0...100, customStep: 100), 0)
     }
 
+    func testCompactStepAdjustmentUsesDefaultBaselineAndClamps() {
+        XCTAssertEqual(MediaKeyLevels.defaultStepPercent, 6)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(0, delta: 1), 7)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(0, delta: -1), 5)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(5, delta: 1), 6)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(5, delta: -1), 4)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(1, delta: -1), 1)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(100, delta: 1), 100)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(99, delta: 3), 100)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(50, delta: 0), 50)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(-5, delta: 0), 0)
+        XCTAssertEqual(MediaKeyLevels.adjustedCustomStep(150, delta: 0), 100)
+    }
+
     func testBacklightSymbolFollowsDisplayKind() {
         XCTAssertEqual(MediaKeyLevels.backlightSymbol(isBuiltin: false), "display")
         XCTAssertEqual(MediaKeyLevels.backlightSymbol(isBuiltin: true), "laptopcomputer")

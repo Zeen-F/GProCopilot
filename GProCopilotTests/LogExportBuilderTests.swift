@@ -187,6 +187,27 @@ final class LogExportBuilderTests: XCTestCase {
                        "failed:token=<redacted>")
     }
 
+    func testEnvironmentIncludesMediaKeyCaptureModeAndBackendStatus() {
+        var snapshot = makeSnapshot()
+        snapshot.mediaKeyCaptureMode = "limitedAccess"
+        snapshot.mediaKeyBackendStatus = "limitedAccessHID(available=true, initialized=true)"
+        let report = LogExportBuilder.build(snapshot: snapshot, runtimeLog: "",
+                                            timeZone: fixedTimeZone)
+        let environment = section("=== Environment ===", in: report)
+        XCTAssertTrue(environment.contains("captureMode=limitedAccess"), environment)
+        XCTAssertTrue(environment.contains(
+            "backend=limitedAccessHID(available=true, initialized=true)"), environment)
+
+        var empty = makeSnapshot()
+        empty.mediaKeyCaptureMode = ""
+        empty.mediaKeyBackendStatus = ""
+        let emptyReport = LogExportBuilder.build(snapshot: empty, runtimeLog: "",
+                                                 timeZone: fixedTimeZone)
+        let emptyEnvironment = section("=== Environment ===", in: emptyReport)
+        XCTAssertTrue(emptyEnvironment.contains("captureMode=None"), emptyEnvironment)
+        XCTAssertTrue(emptyEnvironment.contains("backend=None"), emptyEnvironment)
+    }
+
     func testNoWarningsOrErrorsWritesNone() {
         let runtime = "[2026-12-21 00:00:00.000] [INFO] [App] started\n"
         let report = LogExportBuilder.build(snapshot: LogExportSnapshot(), runtimeLog: runtime)

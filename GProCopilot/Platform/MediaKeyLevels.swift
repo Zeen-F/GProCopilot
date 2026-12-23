@@ -28,6 +28,8 @@ enum BrightnessTargetScreen: Equatable {
 /// 或卡在边界，所以先把当前值映射到最近档位，移动一格后再换算回百分比。
 enum MediaKeyLevels {
     static let notchCount = 16
+    /// `step == 0`（系统默认 16 档）在步进交互中近似对应的百分比刻度。
+    static let defaultStepPercent = 6
 
     /// 解析自定义步长输入：留空或 `<= 0` 恢复系统默认 16 档，`1...100` 返回原值，
     /// 超过 100 夹紧为 100；非法文本回退到上一次有效值。
@@ -37,6 +39,16 @@ enum MediaKeyLevels {
         guard let value = Int(trimmed) else { return fallback }
         if value <= 0 { return 0 }
         return min(value, 100)
+    }
+
+    /// 紧凑步进控件的加减结果：保留 `0 = 系统默认` 的输入约定，
+    /// 步进时以默认约 6% 为基准，结果夹紧在 `1...100`。
+    static func adjustedCustomStep(_ current: Int, delta: Int) -> Int {
+        let clamped = min(max(current, 0), 100)
+        guard delta != 0 else { return clamped }
+        let base = clamped == 0 ? defaultStepPercent : clamped
+        let next = base + (delta > 0 ? abs(delta) : -abs(delta))
+        return min(max(next, 1), 100)
     }
 
     /// 按一格后应写入的目标值。
