@@ -972,3 +972,108 @@ final class WindowResizeSnapperTests: XCTestCase {
         XCTAssertFalse(snapper.isHeightSnapped)
     }
 }
+
+@MainActor
+final class MainWindowEscapeShortcutTests: XCTestCase {
+    private final class MainCapableWindow: NSWindow {
+        override var canBecomeMain: Bool { true }
+    }
+
+    private final class NonMainWindow: NSWindow {
+        override var canBecomeMain: Bool { false }
+    }
+
+    private func decide(keyCode: UInt16 = MainWindowEscapeShortcut.escapeKeyCode,
+                        modifierFlags: NSEvent.ModifierFlags = [],
+                        isMainWindow: Bool = true,
+                        hasAttachedSheet: Bool = false,
+                        hasModalWindow: Bool = false,
+                        isRecordingShortcut: Bool = false,
+                        isEditingText: Bool = false,
+                        isReleaseNotesPresented: Bool = false) -> Bool {
+        MainWindowEscapeShortcut.shouldClose(
+            keyCode: keyCode,
+            modifierFlags: modifierFlags,
+            isMainWindow: isMainWindow,
+            hasAttachedSheet: hasAttachedSheet,
+            hasModalWindow: hasModalWindow,
+            isRecordingShortcut: isRecordingShortcut,
+            isEditingText: isEditingText,
+            isReleaseNotesPresented: isReleaseNotesPresented)
+    }
+
+    func testPlainEscapeOnMainWindowAllowsClose() {
+        XCTAssertTrue(decide())
+        XCTAssertTrue(decide(modifierFlags: [.capsLock, .numericPad, .function]))
+    }
+
+    func testEscapeWithBlockingModifiersDoesNotClose() {
+        for flags in [NSEvent.ModifierFlags.command, .option, .control, .shift] {
+            XCTAssertFalse(decide(modifierFlags: flags), "修饰键 \(flags) 不应触发 Esc 关闭")
+        }
+        XCTAssertFalse(decide(modifierFlags: [.command, .shift]))
+    }
+
+    func testNonEscapeKeyDoesNotClose() {
+        XCTAssertFalse(decide(keyCode: 36))
+    }
+
+    func testBlockedStatesDoNotClose() {
+        XCTAssertFalse(decide(isMainWindow: false), "非主窗口不应响应")
+        XCTAssertFalse(decide(hasAttachedSheet: true), "存在 attachedSheet 时应交由 Sheet 处理")
+        XCTAssertFalse(decide(hasModalWindow: true), "存在模态窗口时不应关闭主窗口")
+        XCTAssertFalse(decide(isRecordingShortcut: true), "快捷键录制中应取消录制而非关闭窗口")
+        XCTAssertFalse(decide(isEditingText: true), "文本编辑中 Esc 应交给输入控件")
+        XCTAssertFalse(decide(isReleaseNotesPresented: true), "Release Notes 浮层应由 onExitCommand 关闭")
+    }
+
+    func testTargetMainWindowRequiresIdentityAndNonPanel() {
+        let window = MainCapableWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                                      styleMask: [.titled, .closable],
+                                      backing: .buffered,
+                                      defer: false)
+        let otherWindow = MainCapableWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                                           styleMask: [.titled, .closable],
+                                           backing: .buffered,
+                                           defer: false)
+        let nonMainWindow = NonMainWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                                          styleMask: [.titled, .closable],
+                                          backing: .buffered,
+                                          defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                            styleMask: [.titled, .nonactivatingPanel],
+                            backing: .buffered,
+                            defer: false)
+
+        XCTAssertTrue(MainWindowEscapeShortcut.isTargetMainWindow(window, mainWindow: window))
+        XCTAssertFalse(MainWindowEscapeShortcut.isTargetMainWindow(otherWindow, mainWindow: window))
+        XCTAssertFalse(MainWindowEscapeShortcut.isTargetMainWindow(nonMainWindow, mainWindow: nonMainWindow))
+        XCTAssertFalse(MainWindowEscapeShortcut.isTargetMainWindow(panel, mainWindow: panel))
+        XCTAssertFalse(MainWindowEscapeShortcut.isTargetMainWindow(nil, mainWindow: window))
+        XCTAssertFalse(MainWindowEscapeShortcut.isTargetMainWindow(window, mainWindow: nil))
+    }
+
+    func testTextEditingDetectionHonorsEditableTextView() {
+        let textView = NSTextView()
+        textView.isEditable = false
+        XCTAssertFalse(MainWindowEscapeShortcut.isEditingText(firstResponder: textView))
+        textView.isEditable = true
+        XCTAssertTrue(MainWindowEscapeShortcut.isEditingText(firstResponder: textView))
+        XCTAssertFalse(MainWindowEscapeShortcut.isEditingText(firstResponder: NSView()))
+        XCTAssertFalse(MainWindowEscapeShortcut.isEditingText(firstResponder: nil))
+    }
+
+    func testRecordingTrackerCountsNestedSessionsAndClampsAtZero() {
+        let tracker = ShortcutRecordingTracker()
+        XCTAssertFalse(tracker.isRecording)
+        tracker.begin()
+        XCTAssertTrue(tracker.isRecording)
+        tracker.begin()
+        tracker.end()
+        XCTAssertTrue(tracker.isRecording)
+        tracker.end()
+        XCTAssertFalse(tracker.isRecording)
+        tracker.end()
+        XCTAssertFalse(tracker.isRecording)
+    }
+}

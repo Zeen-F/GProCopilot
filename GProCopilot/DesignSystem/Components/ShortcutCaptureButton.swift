@@ -50,6 +50,7 @@ struct ShortcutCaptureButton: View {
     private func startCapturing() {
         stopCapturing()
         isCapturing = true
+        ShortcutRecordingTracker.shared.begin()
 
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -83,6 +84,9 @@ struct ShortcutCaptureButton: View {
     }
 
     private func stopCapturing() {
+        if isCapturing {
+            ShortcutRecordingTracker.shared.end()
+        }
         isCapturing = false
         validationHint = nil
         if let keyMonitor {
