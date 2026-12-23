@@ -338,6 +338,45 @@ final class AppStateTests: XCTestCase {
         }
     }
 
+    func testLightBindingsUIClampAndOptimisticSliderFailureRollback() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+
+        state.setLightIllumination(15)
+        XCTAssertEqual(state.snapshot.lightIllumination, 14)
+        state.setLightIllumination(1)
+        XCTAssertEqual(state.snapshot.lightIllumination, 0)
+        state.setLightIllumination(99)
+        XCTAssertEqual(state.snapshot.lightIllumination, 14)
+
+        state.lightModeBinding.wrappedValue = 0
+        XCTAssertEqual(state.snapshot.lightMode, 0)
+        state.lightColorTempBinding.wrappedValue = 2
+        XCTAssertEqual(state.snapshot.lightColorTemp, 2)
+        state.lightModeBinding.wrappedValue = 2
+        XCTAssertEqual(state.snapshot.lightMode, 2)
+        state.lightColorBinding.wrappedValue = 3
+        XCTAssertEqual(state.snapshot.lightColorValue, 3)
+
+        let failingSession = RecordingMonitorSession()
+        await failingSession.setConnected()
+        let failingState = makeState(failingSession)
+        await eventually { failingState.isConnected && failingState.hasReceivedInitialSnapshot }
+        await failingSession.setFailWrites(true)
+        failingState.setPictureSlider(
+            title: "对比度",
+            value: 88,
+            jniKey: nil,
+            settingsKeys: ["picture_contrast"],
+            debounceMs: 0)
+        XCTAssertEqual(failingState.snapshot.contrast, 88)
+        await eventually(timeout: 1) { failingState.snapshot.contrast == nil }
+        failingState.setMonitorVolume(55)
+        XCTAssertEqual(failingState.snapshot.volume, 55)
+    }
+
     func testInvalidationDuringRefreshQueuesOneFreshRead() async {
         let session = RecordingMonitorSession()
         await session.setConnected()
@@ -614,24 +653,25 @@ final class AppStateTests: XCTestCase {
 
         let session = RecordingMonitorSession()
         await session.setConnected()
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true },
+                             persistStateDebounce: .milliseconds(20))
         await eventually { state.isConnected }
         state.connection.onConnected?()
         await eventually { state.snapshot.volume == 40 }
-        try await Task.sleep(for: .milliseconds(450))
-        XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 40)
+        await eventually(timeout: 1) { store.load(deviceId: "dev-1")?.volume == 40 }
 
         await session.holdVolumeWrites()
         let write = Task { try await state.pipeline.setVolume(77, debounceMs: 0) }
         await session.waitForVolumeWrite()
         await eventually { state.snapshot.volume == 77 }
-        try await Task.sleep(for: .milliseconds(450))
+        // 等待超过 20ms 持久化去抖窗口，确认未确认音量不会落盘。
+        try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 40,
                        "尚未确认的乐观音量不应覆盖已确认状态")
 
         await session.completeVolumeWrite()
         try? await write.value
-        try await Task.sleep(for: .milliseconds(450))
+        await eventually(timeout: 1) { store.load(deviceId: "dev-1")?.volume == 77 }
         XCTAssertEqual(store.load(deviceId: "dev-1")?.volume, 77,
                        "写入确认后应持久化最新音量")
     }
@@ -666,12 +706,19 @@ final class AppStateTests: XCTestCase {
         let session = RecordingMonitorSession()
         await session.setConnected()
         await session.setDeviceState(MonitorDeviceState(volume: 80, muted: false, backlight: 60))
-        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true })
+        let state = AppState(session: session, defaults: defaults, isMonitorAttached: { true },
+                             profileVerifyDelay: .milliseconds(20),
+                             persistStateDebounce: .milliseconds(20))
         await eventually { state.isConnected }
         state.connection.onConnected?()
         await eventually { state.presets.isBusy }
 
-        try await Task.sleep(for: .seconds(2.6))
+        await eventually(timeout: 2) {
+            guard !state.presets.isBusy else { return false }
+            let writes = await session.writes
+            return writes.contains("volume=35")
+                && store.load(deviceId: "dev-1")?.volume == 35
+        }
         let writes = await session.writes
         XCTAssertTrue(writes.contains("volume=35"),
                       "初始化期间的刷新不能覆盖保存的目标音量：\(writes)")

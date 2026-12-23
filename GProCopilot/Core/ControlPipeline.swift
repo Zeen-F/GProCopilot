@@ -229,6 +229,7 @@ actor ControlPipeline {
     private var vrrReadbackTimeoutNanoseconds: UInt64 = 8_000_000_000
     private var vrrPollIntervalNanoseconds: UInt64 = 500_000_000
     private var presetRefreshDelayNanoseconds: UInt64 = 900_000_000
+    private var pictureRefreshDelayNanoseconds: UInt64 = 900_000_000
     private var crosshairRetriggerDelayNanoseconds: UInt64 = 450_000_000
     private var vrrPictureRestoreRetryNanoseconds: UInt64 = 2_500_000_000
     private var vrrPictureRestoreTask: Task<Void, Never>?
@@ -248,6 +249,10 @@ actor ControlPipeline {
 
     func configurePresetRefreshDelay(_ nanoseconds: UInt64) {
         presetRefreshDelayNanoseconds = nanoseconds
+    }
+
+    func configurePictureRefreshDelay(_ nanoseconds: UInt64) {
+        pictureRefreshDelayNanoseconds = nanoseconds
     }
 
     func configureCrosshairRetriggerDelay(_ nanoseconds: UInt64) {
@@ -1354,7 +1359,9 @@ actor ControlPipeline {
     /// picture_mode 会触发固件整套重置联动参数，稍后回读一次把背光/锐度/饱和度同步回来。
     private func schedulePictureRefresh() {
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            if let delay = await self?.pictureRefreshDelayNanoseconds, delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
             guard !Task.isCancelled, let self else { return }
             await self.refresh(.picture)
         }

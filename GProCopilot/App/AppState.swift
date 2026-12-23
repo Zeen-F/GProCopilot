@@ -79,6 +79,7 @@ final class AppState: ObservableObject {
     private let externalDisplayIDProvider: @MainActor () -> CGDirectDisplayID?
     private let hdrRenegotiationDelay: Duration
     private let hdrScreenChangeSettleDelay: Duration
+    private let persistStateDebounce: Duration
     private var cancellables: Set<AnyCancellable> = []
     private var snapshotTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
@@ -117,6 +118,8 @@ final class AppState: ObservableObject {
          externalDisplayIDProvider: (@MainActor () -> CGDirectDisplayID?)? = nil,
          hdrRenegotiationDelay: Duration = .seconds(2),
          hdrScreenChangeSettleDelay: Duration = .milliseconds(1200),
+         profileVerifyDelay: Duration = .milliseconds(1800),
+         persistStateDebounce: Duration = .milliseconds(300),
          logger: AppLogger = .shared,
          now: @escaping () -> Date = Date.init,
          loginItemService: LoginItemService? = nil,
@@ -141,6 +144,7 @@ final class AppState: ObservableObject {
         self.hdrController = hdrController ?? DisplayHDRController()
         self.hdrRenegotiationDelay = hdrRenegotiationDelay
         self.hdrScreenChangeSettleDelay = hdrScreenChangeSettleDelay
+        self.persistStateDebounce = persistStateDebounce
         let activeSession = session ?? MonitorSession(onLog: { level, message in
             logger.log(level, module: "Session", message)
         })
@@ -169,7 +173,8 @@ final class AppState: ObservableObject {
             pipeline: pipe,
             defaults: defaults,
             identityProvider: { conn.currentMonitorIdentity },
-            excludeBacklightProvider: { bright.isActive })
+            excludeBacklightProvider: { bright.isActive },
+            verifyDelay: profileVerifyDelay)
         self.presets = presetCoord
 
         self.input = InputCoordinator(pipeline: pipe, defaults: defaults)
@@ -458,8 +463,9 @@ final class AppState: ObservableObject {
               let deviceId = currentDeviceId else { return }
         let generation = connectionGeneration
         persistStateTask?.cancel()
+        let debounce = persistStateDebounce
         persistStateTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: debounce)
             guard !Task.isCancelled, let self, !self.isConnectionInitializing,
                   self.isConnected, self.connectionGeneration == generation,
                   self.currentDeviceId == deviceId else { return }

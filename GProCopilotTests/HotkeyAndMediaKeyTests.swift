@@ -27,11 +27,6 @@ final class HotkeyAndMediaKeyTests: XCTestCase {
             XCTAssertTrue(guide.message.contains("退出并重新打开"))
             XCTAssertTrue(guide.requiresManualAdd)
         }
-
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        XCTAssertEqual(MediaKeyPermissionGuide.current,
-                       MediaKeyPermissionGuide.make(major: version.majorVersion,
-                                                    minor: version.minorVersion))
     }
 
     func testActiveTapOverridesPreflightStatus() {

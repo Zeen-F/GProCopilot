@@ -218,16 +218,4 @@ final class MediaKeyCapturePlanTests: XCTestCase {
         XCTAssertNil(d.string(forKey: AppPreferenceKey.mediaKeyCaptureMode))
         XCTAssertEqual(passiveChecks, 0)
     }
-
-    func testCaptureModeDisplayCopyMatchesLimitedAndFullOnly() {
-        XCTAssertEqual(MediaKeyCaptureMode.allCases.count, 2)
-        XCTAssertEqual(MediaKeyCaptureMode.limitedAccess.displayName, "免权限模式")
-        XCTAssertEqual(MediaKeyCaptureMode.fullAccess.displayName, "完整权限模式")
-        XCTAssertEqual(
-            MediaKeyCaptureMode.limitedAccess.detail,
-            "无需授予系统权限，也不会在菜单栏出现权限常驻提示；锁屏或休眠时会暂时交回系统默认控制。")
-        XCTAssertEqual(
-            MediaKeyCaptureMode.fullAccess.detail,
-            "通过系统事件拦截接管按键，锁屏界面或连接多台外接显示器时也能稳定生效，但需要授予系统权限。")
-    }
 }

@@ -32,18 +32,37 @@ final class GamePresetTests: XCTestCase {
         XCTAssertNil(GamePreset(rawMTK: 24))
         XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabels[24], "杜比视界 FILMMAKER MODE")
         XCTAssertNil(ControlOptionCatalog.Picture.sceneLabels[GamePreset.fps.rawMTK(isHDR: false)])
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 2), "标准")
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 22), "HDR 标准")
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 15), "HDR 游戏")
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 17), "HDR 电影")
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 0), "标准")
+        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 7), "HDR 标准")
+        XCTAssertFalse(ControlOptionCatalog.Picture.sceneLabels.values.contains { $0.contains("Dolby Vision") })
     }
 
     /// 概览页仍然只有三个主模式；六种 SDR/HDR 子场景统一归入游戏 / HDR 游戏。
     func testOverviewGroupsEveryPresetIntoThreeChoiceGameMode() {
         XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: false).count, 3)
         XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: true).count, 3)
+        XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: false).map(\.value), [2, 3, 4])
+        XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: true).map(\.value), [22, 17, 15])
         for preset in GamePreset.allCases {
             XCTAssertEqual(MonitorHardwareSpec.uiPictureMode(
                 fromMtk: preset.rawMTK(isHDR: false)), 4)
             XCTAssertEqual(MonitorHardwareSpec.uiPictureMode(
                 fromMtk: preset.rawMTK(isHDR: true)), 15)
         }
+        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(22))
+        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(7))
+        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(15))
+        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(17))
+        XCTAssertTrue(MonitorHardwareSpec.isGamePictureMode(15))
+        XCTAssertFalse(MonitorHardwareSpec.isGamePictureMode(22))
+        XCTAssertFalse(MonitorHardwareSpec.isGamePictureMode(17))
+        let hdrGameSnapshot = MonitorSnapshot(pictureMode: 15)
+        XCTAssertTrue(hdrGameSnapshot.isHDR)
+        XCTAssertTrue(hdrGameSnapshot.isGameMode)
     }
 
     func testSettingsCodecKeepsRawPresetAndExposesTypedPreset() {

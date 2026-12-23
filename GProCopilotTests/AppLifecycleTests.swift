@@ -325,10 +325,9 @@ final class AppLifecycleTests: XCTestCase {
         )
 
         let window = controller.makeWindow(for: state)
-        let expectedContent = MainWindowGeometry.minimumContentSize(
-            for: MainWindowGeometry.launchScreen)
+        let visibleFrame = MainWindowGeometry.visibleFrame(for: window)
+        let expectedContent = MainWindowGeometry.minimumContentSize(forVisibleFrame: visibleFrame)
 
-        XCTAssertEqual(expectedContent, CGSize(width: 900, height: 620))
         XCTAssertEqual(window.contentMinSize.width, expectedContent.width, accuracy: 0.5)
         XCTAssertEqual(window.contentMinSize.height, expectedContent.height, accuracy: 0.5)
         XCTAssertEqual(window.minSize.width, expectedContent.width, accuracy: 0.5)
@@ -366,13 +365,16 @@ final class AppLifecycleTests: XCTestCase {
             let result = window.delegate?.windowWillResize?(
                 window, to: NSSize(width: 400, height: 300))
             let visibleFrame = MainWindowGeometry.visibleFrame(for: window)
+            let expectedContent = MainWindowGeometry.minimumContentSize(forVisibleFrame: visibleFrame)
             let minimum = MainWindowGeometry.minimumFrameSize(
                 for: window, visibleFrame: visibleFrame)
             XCTAssertNotNil(result)
             XCTAssertEqual(result?.width ?? 0, minimum.width, accuracy: 0.5)
             XCTAssertEqual(result?.height ?? 0, minimum.height, accuracy: 0.5)
-            XCTAssertEqual(minimum.width, 900, accuracy: 0.5)
-            XCTAssertEqual(minimum.height, 620, accuracy: 0.5)
+            XCTAssertEqual(window.contentMinSize.width, expectedContent.width, accuracy: 0.5)
+            XCTAssertEqual(window.contentMinSize.height, expectedContent.height, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(minimum.width, visibleFrame.width + 0.5)
+            XCTAssertLessThanOrEqual(minimum.height, visibleFrame.height + 0.5)
         }
     }
 

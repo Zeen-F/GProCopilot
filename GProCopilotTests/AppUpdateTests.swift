@@ -73,10 +73,11 @@ private func updateTestManifestData(
     body: String = "修复若干问题\n提升连接稳定性",
     htmlURL: String = "https://github.com/silence1422/GProCopilot/releases/tag/v1.0.6",
     downloadURL: String = "https://github.com/silence1422/GProCopilot/releases/download/v1.0.6/GProCopilot-1.0.6.dmg",
-    sha256: String? = String(repeating: "a", count: 64)
+    sha256: String? = String(repeating: "a", count: 64),
+    schemaVersion: Int = 1
 ) -> Data {
     var object: [String: Any] = [
-        "schema_version": 1,
+        "schema_version": schemaVersion,
         "tag_name": tag,
         "version": version,
         "title": title,
@@ -258,6 +259,75 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
         XCTAssertNil(request.value(forHTTPHeaderField: "X-GitHub-Api-Version"))
         XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "GProCopilot/1.0.5")
+        XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+    }
+
+    func testClientAcceptsManifestWithoutHashAndNormalizesHash() async throws {
+        let noHash = updateTestManifestData(sha256: nil)
+        let noHashClient = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
+            (noHash, updateTestResponse())
+        })
+        let withoutHash = try await noHashClient.fetchLatestRelease()
+        XCTAssertEqual(withoutHash?.version, "1.0.6")
+        XCTAssertNil(withoutHash?.sha256)
+
+        let upperHash = updateTestManifestData(sha256: String(repeating: "AB", count: 32))
+        let upperClient = GitHubReleaseClient(currentVersion: "1.0.5", fetch: { _ in
+            (upperHash, updateTestResponse())
+        })
+        let normalized = try await upperClient.fetchLatestRelease()
+        XCTAssertEqual(normalized?.sha256, String(repeating: "ab", count: 32))
+    }
+
+    func testClientRejectsInvalidManifestResponsesWithoutRetry() async throws {
+        let cases: [(Int, Data)] = [
+            (500, updateTestManifestData()),
+            (200, Data("broken".utf8)),
+            (200, updateTestManifestData(sha256: "invalid")),
+            (200, updateTestManifestData(schemaVersion: 2)),
+            (200, updateTestManifestData(version: "1.0.7")),
+            (200, updateTestManifestData(downloadURL: "http://github.com/app.dmg")),
+            (200, updateTestManifestData(htmlURL: "https://evil.example/release")),
+        ]
+        for (code, data) in cases {
+            var requests = 0
+            let client = GitHubReleaseClient(currentVersion: "1", fetch: { request in
+                requests += 1
+                return (data, updateTestResponse(statusCode: code))
+            })
+            do {
+                _ = try await client.fetchLatestRelease()
+                XCTFail("必须拒绝非法响应（status=\(code)）")
+            } catch {
+                XCTAssertEqual(requests, 1)
+            }
+        }
+
+        var urls: [URL] = []
+        let notFound = GitHubReleaseClient(currentVersion: "1", fetch: { request in
+            urls.append(request.url!)
+            return (Data(), updateTestResponse(statusCode: 404))
+        })
+        do {
+            _ = try await notFound.fetchLatestRelease()
+            XCTFail("404 应直接抛错")
+        } catch let error as AppUpdateError {
+            XCTAssertEqual(error, .httpStatus(404))
+        }
+        XCTAssertEqual(urls, [GitHubReleaseClient.latestReleaseURL])
+        XCTAssertEqual(urls.count, 1)
+
+        var requests = 0
+        let networkFailure = GitHubReleaseClient(currentVersion: "1", fetch: { _ in
+            requests += 1
+            throw URLError(.timedOut)
+        })
+        do {
+            _ = try await networkFailure.fetchLatestRelease()
+            XCTFail("网络失败应抛错")
+        } catch {
+            XCTAssertEqual(requests, 1)
+        }
     }
 
     func testClientSkipsPrereleaseManifests() async throws {
@@ -314,6 +384,7 @@ final class AppUpdateTests: XCTestCase {
             recorder.record(request)
             return (response, data)
         }
+        addTeardownBlock { StubUpdateURLProtocol.setHandler(nil) }
         defer { StubUpdateURLProtocol.setHandler(nil) }
 
         let client = GitHubReleaseClient(currentVersion: "1.0.5", session: session)
@@ -504,6 +575,24 @@ final class AppUpdateTests: XCTestCase {
         currentDate.addTimeInterval(61)
         await service.checkForUpdates(userInitiated: false)
         XCTAssertEqual(recorder.count, 2)
+        XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil))
+    }
+
+    func testManualCheckClearsFutureRateLimitCooldown() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let defaults = makeDefaults()
+        defaults.set(now.addingTimeInterval(3600), forKey: AppPreferenceKey.updateRateLimitUntil)
+        let logger = try makeLogger()
+        let data = updateTestManifestData()
+        let service = makeService(currentVersion: "1", defaults: defaults, logger: logger,
+                                  now: { now }, fetch: { request in
+            XCTAssertEqual(request.url?.host, "github.com")
+            return (data, updateTestResponse())
+        })
+        await service.checkForUpdates(userInitiated: true)
+        guard case .available = service.state else {
+            return XCTFail("应成功发现更新")
+        }
         XCTAssertNil(defaults.object(forKey: AppPreferenceKey.updateRateLimitUntil))
     }
 

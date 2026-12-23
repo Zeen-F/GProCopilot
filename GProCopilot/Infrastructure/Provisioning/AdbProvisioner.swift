@@ -112,6 +112,7 @@ final class AdbProvisioner {
     private let now: () -> Date
     private let agentApkPathProvider: () -> String?
     private let commandRunner: (([String], TimeInterval) -> ProcessResult)?
+    private let deviceStateTimeout: TimeInterval
 
     init(adbPath: String = AdbProvisioner.locateAdb(),
          serverPort: String = "5038",
@@ -119,7 +120,8 @@ final class AdbProvisioner {
          now: @escaping () -> Date = Date.init,
          agentApkPathProvider: @escaping () -> String? = AdbProvisioner.agentApkPath,
          onLog: ((LogLevel, String) -> Void)? = nil,
-         commandRunner: (([String], TimeInterval) -> ProcessResult)? = nil) {
+         commandRunner: (([String], TimeInterval) -> ProcessResult)? = nil,
+         deviceStateTimeout: TimeInterval = 3) {
         self.adbPath = adbPath
         self.serverPort = serverPort
         self.sleeper = sleeper
@@ -127,6 +129,7 @@ final class AdbProvisioner {
         self.agentApkPathProvider = agentApkPathProvider
         self.onLog = onLog
         self.commandRunner = commandRunner
+        self.deviceStateTimeout = deviceStateTimeout
     }
 
     // MARK: - 资源定位
@@ -561,7 +564,7 @@ final class AdbProvisioner {
     func deviceState(host: String) -> String {
         let target = Self.serial(forHost: host)
         guard !target.isEmpty else { return "unknown" }
-        return run(["-s", target, "get-state"], timeout: 3)
+        return run(["-s", target, "get-state"], timeout: deviceStateTimeout)
             .output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

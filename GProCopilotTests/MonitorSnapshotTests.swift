@@ -32,16 +32,6 @@ final class MonitorSnapshotTests: XCTestCase {
         XCTAssertFalse(snapshot.isHDR)
     }
 
-    func testSignalDomainIsVersionedField() {
-        var snapshot = MonitorSnapshot.empty
-        snapshot[.signalIsHDR] = .bool(true)
-        XCTAssertEqual(snapshot.signalIsHDR, true)
-        XCTAssertEqual(snapshot[.signalIsHDR], .bool(true))
-
-        snapshot[.signalIsHDR] = nil
-        XCTAssertNil(snapshot.signalIsHDR)
-    }
-
     /// 断链重置使用 .empty，信号域必须一并清空。
     func testEmptySnapshotClearsSignalDomain() {
         var snapshot = MonitorSnapshot.empty

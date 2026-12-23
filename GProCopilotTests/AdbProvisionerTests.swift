@@ -518,13 +518,14 @@ final class AdbProvisionerTests: XCTestCase {
         """.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
-        let provisioner = AdbProvisioner(adbPath: script.path, serverPort: "5099")
+        let provisioner = AdbProvisioner(adbPath: script.path, serverPort: "5099",
+                                         deviceStateTimeout: 0.5)
         let start = Date()
         let first = provisioner.deviceState(host: "192.0.2.20")
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertNotEqual(first, "device")
-        XCTAssertGreaterThanOrEqual(elapsed, 2.5, "应在 deviceState 的 3 秒超时后返回")
-        XCTAssertLessThan(elapsed, 5.0, "管道提前关闭后不能在进程退出等待上悬挂")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.4, "应在 deviceState 的短超时窗口后返回")
+        XCTAssertLessThan(elapsed, 2.0, "管道提前关闭后不能在进程退出等待上悬挂")
 
         let secondStart = Date()
         let second = provisioner.deviceState(host: "192.0.2.20")

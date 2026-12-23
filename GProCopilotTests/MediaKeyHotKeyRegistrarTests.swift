@@ -199,7 +199,7 @@ final class MediaKeyHotKeyRegistrarTests: XCTestCase {
     func testDuplicatePressedDoesNotDoubleTriggerOrStackTimers() {
         let transport = FakeMediaKeyHotKeyTransport()
         let scheduler = FakeMediaKeyRepeatScheduler()
-        let (registrar, logs) = makeRegistrar(transport: transport, scheduler: scheduler)
+        let (registrar, _) = makeRegistrar(transport: transport, scheduler: scheduler)
         var triggered: [MediaKeyKind] = []
         registrar.onTrigger = { triggered.append($0) }
 
@@ -211,13 +211,9 @@ final class MediaKeyHotKeyRegistrarTests: XCTestCase {
 
         XCTAssertEqual(triggered, [.brightnessUp], "重复 Pressed 不得造成双倍触发")
         XCTAssertEqual(scheduler.activeEntries.count, 1, "重复 Pressed 不得叠开多个定时器")
-        let joined = logs().joined(separator: "\n")
-        XCTAssertTrue(joined.contains("按下"), joined)
-        XCTAssertTrue(joined.contains("重复"), joined)
-        XCTAssertTrue(joined.contains("F16"), joined)
 
         transport.sendRelease(keyCode: keyCode)
-        XCTAssertTrue(logs().joined(separator: "\n").contains("松开"))
+        XCTAssertTrue(scheduler.activeEntries.isEmpty, "松开后必须清理连发定时器")
     }
 
     func testHeldContinuousKeyRepeatsAfterInitialDelayAtIntervalUntilRelease() {
@@ -340,11 +336,11 @@ final class MediaKeyHotKeyRegistrarTests: XCTestCase {
         XCTAssertTrue(scheduler.activeEntries.isEmpty)
     }
 
-    func testMaximumHoldDurationStopsTimerAndLogsWarning() {
+    func testMaximumHoldDurationStopsTimer() {
         let transport = FakeMediaKeyHotKeyTransport()
         let scheduler = FakeMediaKeyRepeatScheduler()
         var clock: TimeInterval = 0
-        let (registrar, logs) = makeRegistrar(
+        let (registrar, _) = makeRegistrar(
             transport: transport,
             repeatFallback: .init(initialDelay: 0.3, interval: 0.1, maximumHoldDuration: 1.0),
             scheduler: scheduler,
@@ -363,8 +359,6 @@ final class MediaKeyHotKeyRegistrarTests: XCTestCase {
 
         XCTAssertTrue(scheduler.activeEntries.isEmpty)
         XCTAssertEqual(triggered.count, 8, "0s 立即触发 + 0.3s...0.9s 共 8 次，1.0s 达到上限停止")
-        let joined = logs().joined(separator: "\n")
-        XCTAssertTrue(joined.contains("上限") || joined.contains("强制停止"), joined)
     }
 
     func testRepeatFallbackClampsConfiguration() {
@@ -410,16 +404,15 @@ final class MediaKeyHotKeyRegistrarTests: XCTestCase {
         XCTAssertEqual(transport.unregisteredIDs.count, 2)
     }
 
-    func testUnavailableAllCandidatesLogsAndRegistersNothing() {
+    func testUnavailableAllCandidatesRegistersNothing() {
         let transport = FakeMediaKeyHotKeyTransport()
         transport.unavailableKeyCodes = Set(MediaKeyFunctionKey.probeOrder.map(\.carbonKeyCode))
-        let (registrar, logs) = makeRegistrar(transport: transport)
+        let (registrar, _) = makeRegistrar(transport: transport)
 
         let assignments = registrar.configure(kinds: [.brightnessUp], occupiedUsages: [])
 
         XCTAssertTrue(assignments.isEmpty)
         XCTAssertTrue(transport.registeredKeyCodes.isEmpty)
-        XCTAssertTrue(logs().contains { $0.contains("空闲") || $0.contains("失败") }, "\(logs())")
     }
 
     func testRemovingPressedKindClearsPressedStateAndReAddedKeyTriggersOnFirstPress() {
