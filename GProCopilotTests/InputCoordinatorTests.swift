@@ -329,6 +329,34 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(hud.last?.3, "75%")
     }
 
+    func testUnmuteFromZeroVolumeShowsOnlyConfirmedHUD() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: nil))
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.muted = true
+        snapshot.volume = 0
+        coord.snapshotProvider = { snapshot }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.mute)
+
+        XCTAssertFalse(hud.contains { $0.3 == "0%" }, "取消静音不得先闪 0% HUD")
+        let deadline = Date().addingTimeInterval(2)
+        while hud.count < 1 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(hud.count, 1, "只应弹出一次最终确认音量 HUD")
+        XCTAssertEqual(hud.first?.3, "40%")
+        XCTAssertEqual(hud.first?.2 ?? -1, 0.4, accuracy: 0.0001)
+    }
+
     func testUnmuteKeepsSingleHUDWhenConfirmedVolumeMatches() async {
         let session = RecordingMonitorSession()
         await session.setConnected()

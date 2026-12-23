@@ -828,6 +828,26 @@ final class AppStateTests: XCTestCase {
 
     // MARK: - 音量拖动期间的状态隔离
 
+    func testUnmuteFromZeroVolumeDoesNotOptimisticallyShowZero() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setDeviceState(MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: nil))
+        let state = makeState(session)
+        await eventually { state.isConnected && state.hasReceivedInitialSnapshot }
+        state.refreshMonitorVolume()
+        await eventually { state.snapshot.volume == 0 && state.snapshot.muted == true }
+
+        state.setMonitorMuted(false)
+
+        XCTAssertEqual(state.snapshot.muted, true,
+                       "volume == 0 取消静音不得抢先乐观把 muted 设为 false 展示 0")
+        XCTAssertEqual(state.snapshot.volume, 0)
+        await eventually { state.snapshot.muted == false && state.snapshot.volume == 40 }
+        XCTAssertEqual(state.snapshot.volume, 40)
+    }
+
     func testLiveVolumeDragDoesNotUpdateSnapshotAndIgnoresDeviceBroadcast() async {
         let suite = "AppStateTests.LiveVolumeDrag.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!

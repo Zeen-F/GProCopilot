@@ -911,7 +911,11 @@ final class AppState: ObservableObject {
     }
 
     func setMonitorMuted(_ muted: Bool) {
-        applyOptimisticSnapshot { $0.muted = muted }
+        // 取消静音且当前音量为 0 时不抢先乐观展示 (muted: false, volume: 0)，
+        // 等待管线返回确认快照后一次性刷新 UI。
+        if muted || (snapshot.volume ?? 0) > 0 {
+            applyOptimisticSnapshot { $0.muted = muted }
+        }
         Task { [weak self] in
             guard let self else { return }
             do {

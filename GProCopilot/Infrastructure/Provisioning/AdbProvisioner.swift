@@ -794,6 +794,10 @@ final class AdbProvisioner {
         _ = shell("pm grant \(package) android.permission.WRITE_SECURE_SETTINGS", target: target)
         _ = shell("pm grant \(package) android.permission.POST_NOTIFICATIONS", target: target)
         _ = shell("cmd deviceidle whitelist +\(package)", target: target)
+        // 显式后台运行豁免：部分低版本固件可能不支持这两个 AppOp，
+        // shell() 失败只记录 warn 日志，不阻断整体配置/升级流程。
+        _ = shell("cmd appops set \(package) RUN_IN_BACKGROUND allow", target: target)
+        _ = shell("cmd appops set \(package) RUN_ANY_IN_BACKGROUND allow", target: target)
         return agentPermissionStatus(package: package, target: target)
     }
 

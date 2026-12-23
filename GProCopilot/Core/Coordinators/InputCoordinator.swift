@@ -432,6 +432,25 @@ final class InputCoordinator: ObservableObject {
 
     private func toggleMuteByMediaKey(currentMuted: Bool, currentVolume: Int) {
         let next = !currentMuted
+        if !next && currentVolume == 0 {
+            // 当前音量为 0 时取消静音：Agent 会短轮询恢复真实音量后再返回首包，
+            // 不在按键瞬间弹 0%，确认快照到达后只弹出一次最终音量。
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.pipeline.setMuted(false)
+                } catch {
+                    self.onLog?(.error, "输入写入失败 \(error.localizedDescription)")
+                    return
+                }
+                let snapshot = await self.pipeline.snapshot
+                guard snapshot.muted == false else { return }
+                let volume = snapshot.volume ?? 0
+                self.showLevelHUD(MediaKeyLevels.volumeSymbol(value: volume, muted: false), "静音",
+                                  MediaKeyLevels.fraction(volume), "\(volume)%")
+            }
+            return
+        }
         showLevelHUD(MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next), "静音",
                      next ? 0 : MediaKeyLevels.fraction(currentVolume),
                      next ? "静音" : "\(currentVolume)%")

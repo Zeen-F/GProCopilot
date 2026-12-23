@@ -319,11 +319,67 @@ final class AdbProvisionerTests: XCTestCase {
         XCTAssertTrue(commands.contains {
             $0.contains("pm grant \(package) android.permission.WRITE_SECURE_SETTINGS")
         })
+        XCTAssertTrue(commands.contains {
+            $0.contains("cmd appops set \(package) RUN_IN_BACKGROUND allow")
+        })
+        XCTAssertTrue(commands.contains {
+            $0.contains("cmd appops set \(package) RUN_ANY_IN_BACKGROUND allow")
+        })
         XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") })
         XCTAssertFalse(commands.contains {
             $0.contains("uninstall") || $0.contains("pm clear") || $0.contains("rm -rf")
                 || $0.contains("IMPORT_PAIRING")
         }, "原地升级不得卸载、清数据或重新配对")
+    }
+
+    func testAppOpsFailureLogsWarnAndDoesNotBlockUpgrade() throws {
+        var logs: [(LogLevel, String)] = []
+        let package = AgentIdentity.package
+        let portHex = String(format: "%04X", Int(AgentIdentity.port))
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { _ in },
+            now: { Date(timeIntervalSince1970: 0) },
+            agentApkPathProvider: { "/tmp/fake-GProCopilotAgent.apk" },
+            onLog: { level, message in logs.append((level, message)) },
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.contains("install") { return .init(output: "Success\n", exitCode: 0) }
+                if joined.contains("pm path") {
+                    return .init(output: "package:/data/app/\(package)/base.apk\n", exitCode: 0)
+                }
+                if joined.contains("dumpsys package") {
+                    return .init(output: """
+                        Package [\(package)] (123):
+                          versionCode=12
+                          android.permission.WRITE_SECURE_SETTINGS: granted=true
+                          android.permission.POST_NOTIFICATIONS: granted=true
+                        """, exitCode: 0)
+                }
+                if joined.contains("deviceidle whitelist") {
+                    return .init(output: "\(package)\n", exitCode: 0)
+                }
+                if joined.contains("cmd appops set") {
+                    return .init(output: "Error: Unknown operation string\n", exitCode: 1)
+                }
+                if joined.contains("am start-foreground-service") {
+                    return .init(output: "Starting service: ComponentInfo{\(package)}\n", exitCode: 0)
+                }
+                if joined.contains("pidof ") { return .init(output: "4321\n", exitCode: 0) }
+                if joined.contains("/proc/net/tcp") {
+                    return .init(
+                        output: "   6: 00000000000000000000000000000000:\(portHex) "
+                            + "00000000000000000000000000000000:0000 0A 00000000:00000000\n",
+                        exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        try provisioner.upgradeAgentInPlace(host: "192.0.2.20", package: package).get()
+        XCTAssertTrue(logs.contains { $0.0 == .warn && $0.1.contains("ADB 命令失败") },
+                      "AppOps 返回非零时应仅记录 warn 日志，不阻断升级流程")
     }
 
     func testSetAdbEnabledViaShellWritesGlobalSetting() {

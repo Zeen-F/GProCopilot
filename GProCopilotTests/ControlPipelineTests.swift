@@ -653,6 +653,36 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(snapshot.muted, false)
     }
 
+    func testUnmuteFromZeroVolumeSkipsIntermediateZeroSnapshot() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(5_000_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let log = SnapshotLog()
+        let stream = await pipeline.subscribeSnapshots()
+        let consumer = Task { for await snap in stream { log.append(snap) } }
+        try await Task.sleep(for: .milliseconds(20))
+        let beforeCount = log.values.count
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let emitted = Array(log.values.dropFirst(beforeCount))
+        XCTAssertFalse(
+            emitted.contains { $0.muted == false && ($0.volume ?? 0) == 0 },
+            "取消静音不得先发射 (muted: false, volume: 0) 中间态")
+        XCTAssertTrue(
+            emitted.contains { $0.muted == false && $0.volume == 40 },
+            "应直接落到首包确认的 (muted: false, volume: 40)")
+        consumer.cancel()
+    }
+
     func testUnmuteReadbackFetchesVolumeWhenConfirmationOmitsIt() async throws {
         let session = FakeSession()
         await session.setConnected()

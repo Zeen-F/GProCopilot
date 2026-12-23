@@ -905,7 +905,11 @@ actor ControlPipeline {
         pendingWriteVersions.removeValue(forKey: .muted)
         pendingVolumeRequest = nil
         let (ver, prev) = bumpVersion(for: [.muted, .volume])
-        applyOptimistic([.muted: .bool(muted)])
+        // 取消静音且当前音量为 0：跳过乐观写入，避免在 Agent 首包返回前
+        // 发出 (muted: false, volume: 0) 的中间态闪烁。
+        if muted || (_snapshot.volume ?? 0) > 0 {
+            applyOptimistic([.muted: .bool(muted)])
+        }
         do {
             let confirmed = try await session.setMuted(muted)
             var updates: [MonitorField: MonitorValue] = [:]
