@@ -56,9 +56,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBrightnessSyncActiveProvider = { false }
@@ -84,9 +87,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBrightnessSyncActiveProvider = { false }
@@ -108,9 +114,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         var audioMatches = false
@@ -133,9 +142,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.mediaBrightnessKeysEnabled = true
@@ -166,9 +178,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -196,9 +211,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -218,9 +236,12 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
         coord.mediaVolumeKeysEnabled = true
         coord.applyMediaKeyTap()
 
@@ -237,12 +258,15 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: pipeline,
             defaults: defaults(),
-            permissionStatusProvider: {
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: {
                 probes += 1
                 return Self.deniedStatus
             },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend)
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend
+            )
+        )
 
         XCTAssertEqual(probes, 0, "Limited Access 启动不得探测 CGEventTap 权限")
         coord.refreshMediaKeyPermissionStatus()
@@ -256,8 +280,13 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         d.set(MediaKeyCaptureMode.limitedAccess.rawValue,
               forKey: AppPreferenceKey.mediaKeyCaptureMode)
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
-        let coord = InputCoordinator(pipeline: pipeline, defaults: d,
-                                     permissionStatusProvider: { Self.deniedStatus })
+        let coord = InputCoordinator(
+            pipeline: pipeline,
+            defaults: d,
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus }
+            )
+        )
         XCTAssertEqual(coord.captureMode, .limitedAccess)
     }
 
@@ -270,16 +299,19 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: {
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: {
                 activeProbes += 1
                 return Self.deniedStatus
             },
-            environment: [:],
-            passiveAuthorizationProvider: {
+                environment: [:],
+                passiveAuthorizationProvider: {
                 passiveChecks += 1
                 return false
             },
-            limitedAccessBackend: FakeMediaKeyCaptureBackend())
+                limitedAccessBackend: FakeMediaKeyCaptureBackend()
+            )
+        )
 
         XCTAssertEqual(coord.captureMode, .limitedAccess)
         XCTAssertEqual(d.string(forKey: AppPreferenceKey.mediaKeyCaptureMode), "limitedAccess")
@@ -295,17 +327,20 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: {
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: {
                 activeProbes += 1
                 return Self.grantedStatus
             },
-            environment: [:],
-            passiveAuthorizationProvider: {
+                environment: [:],
+                passiveAuthorizationProvider: {
                 passiveChecks += 1
                 return true
             },
-            limitedAccessBackend: FakeMediaKeyCaptureBackend(),
-            fullAccessBackend: FakeMediaKeyCaptureBackend())
+                limitedAccessBackend: FakeMediaKeyCaptureBackend(),
+                fullAccessBackend: FakeMediaKeyCaptureBackend()
+            )
+        )
 
         XCTAssertEqual(coord.captureMode, .fullAccess)
         XCTAssertEqual(d.string(forKey: AppPreferenceKey.mediaKeyCaptureMode), "fullAccess")
@@ -322,16 +357,19 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: {
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: {
                 activeProbes += 1
                 return Self.deniedStatus
             },
-            environment: [:],
-            passiveAuthorizationProvider: {
+                environment: [:],
+                passiveAuthorizationProvider: {
                 XCTFail("已有持久化模式不得重新执行首次分流")
                 return true
             },
-            limitedAccessBackend: FakeMediaKeyCaptureBackend())
+                limitedAccessBackend: FakeMediaKeyCaptureBackend()
+            )
+        )
 
         XCTAssertEqual(coord.captureMode, .limitedAccess)
         XCTAssertEqual(activeProbes, 0)
@@ -350,11 +388,14 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: { Self.deniedStatus },
-            environment: [:],
-            limitedAccessBackend: limited,
-            fullAccessBackend: full,
-            audioOutputMatchesProvider: { true })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                environment: [:],
+                limitedAccessBackend: limited,
+                fullAccessBackend: full,
+                audioOutputMatchesProvider: { true }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -392,12 +433,15 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: { Self.grantedStatus },
-            captureMode: .limitedAccess,
-            environment: [:],
-            limitedAccessBackend: limited,
-            fullAccessBackend: full,
-            audioOutputMatchesProvider: { true })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.grantedStatus },
+                captureMode: .limitedAccess,
+                environment: [:],
+                limitedAccessBackend: limited,
+                fullAccessBackend: full,
+                audioOutputMatchesProvider: { true }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -432,12 +476,15 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: { Self.grantedStatus },
-            captureMode: .limitedAccess,
-            environment: [:],
-            limitedAccessBackend: limited,
-            fullAccessBackend: full,
-            audioOutputMatchesProvider: { true })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.grantedStatus },
+                captureMode: .limitedAccess,
+                environment: [:],
+                limitedAccessBackend: limited,
+                fullAccessBackend: full,
+                audioOutputMatchesProvider: { true }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -468,11 +515,14 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: { Self.grantedStatus },
-            environment: [:],
-            limitedAccessBackend: limited,
-            fullAccessBackend: full,
-            audioOutputMatchesProvider: { true })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.grantedStatus },
+                environment: [:],
+                limitedAccessBackend: limited,
+                fullAccessBackend: full,
+                audioOutputMatchesProvider: { true }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -493,11 +543,14 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: d,
-            permissionStatusProvider: { Self.grantedStatus },
-            captureMode: .fullAccess,
-            environment: [:],
-            limitedAccessBackend: limited,
-            fullAccessBackend: full)
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.grantedStatus },
+                captureMode: .fullAccess,
+                environment: [:],
+                limitedAccessBackend: limited,
+                fullAccessBackend: full
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.mediaVolumeKeysEnabled = true
@@ -514,10 +567,13 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend,
-            screenLockStateProvider: { screenLocked })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend,
+                screenLockStateProvider: { screenLocked }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -538,10 +594,13 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend,
-            screenLockStateProvider: { screenLocked })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend,
+                screenLockStateProvider: { screenLocked }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }
@@ -563,10 +622,13 @@ final class LimitedAccessInputCoordinatorTests: XCTestCase {
         let coord = InputCoordinator(
             pipeline: ControlPipeline(session: RecordingMonitorSession()),
             defaults: defaults(),
-            permissionStatusProvider: { Self.deniedStatus },
-            captureMode: .limitedAccess,
-            limitedAccessBackend: backend,
-            screenLockStateProvider: { screenLocked })
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { Self.deniedStatus },
+                captureMode: .limitedAccess,
+                limitedAccessBackend: backend,
+                screenLockStateProvider: { screenLocked }
+            )
+        )
         coord.canControlProvider = { true }
         coord.isTargetAttachedProvider = { true }
         coord.isBuiltinBrightnessAvailableProvider = { true }

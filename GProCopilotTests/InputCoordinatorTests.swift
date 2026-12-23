@@ -18,8 +18,13 @@ final class InputCoordinatorTests: XCTestCase {
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
         let status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
                                               postEventAccess: false, canCreateEventTap: true)
-        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults(),
-                                             permissionStatusProvider: { status })
+        let coord = InputCoordinator(
+            pipeline: pipeline,
+            defaults: defaults(),
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { status }
+            )
+        )
         var messages: [String] = []
         coord.onLog = { _, message in messages.append(message) }
         coord.refreshMediaKeyPermissionStatus(userInitiated: true)
@@ -44,8 +49,13 @@ final class InputCoordinatorTests: XCTestCase {
         let pipeline = ControlPipeline(session: RecordingMonitorSession())
         var status = MediaKeyPermissionStatus(axTrusted: true, listenEventAccess: true,
                                               postEventAccess: false, canCreateEventTap: true)
-        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults(),
-                                             permissionStatusProvider: { status })
+        let coord = InputCoordinator(
+            pipeline: pipeline,
+            defaults: defaults(),
+            captureDependencies: MediaKeyCaptureDependencies(
+                permissionStatusProvider: { status }
+            )
+        )
         var messages: [String] = []
         coord.onLog = { _, message in messages.append(message) }
         coord.refreshMediaKeyPermissionStatus()
