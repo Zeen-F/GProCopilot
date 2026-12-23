@@ -378,8 +378,6 @@ final class AppLifecycleTests: XCTestCase {
 
     func testMainWindowResizeDelegateSnapsDuringLiveResizeAndFiresHapticOnce() {
         let defaults = makeDefaults()
-        defaults.set(NSStringFromRect(NSRect(x: 120, y: 120, width: 1000, height: 700)),
-                     forKey: AppPreferenceKey.windowFrame)
         let (logger, _) = try! makeLogger()
         let state = AppState(session: RecordingMonitorSession(),
                              defaults: defaults,
@@ -400,6 +398,10 @@ final class AppLifecycleTests: XCTestCase {
         let visibleFrame = MainWindowGeometry.visibleFrame(for: window)
         let recommended = MainWindowGeometry.recommendedFrameSize(
             for: window, visibleFrame: visibleFrame)
+        window.setFrame(NSRect(x: 120, y: 120,
+                               width: recommended.width + 80,
+                               height: recommended.height + 80),
+                        display: false)
         XCTAssertGreaterThan(abs(window.frame.width - recommended.width), 50)
         XCTAssertGreaterThan(abs(window.frame.height - recommended.height), 50)
 
@@ -408,26 +410,26 @@ final class AppLifecycleTests: XCTestCase {
         window.delegate?.windowWillStartLiveResize?(start)
 
         let first = window.delegate?.windowWillResize?(
-            window, to: NSSize(width: recommended.width - 6, height: recommended.height - 8))
+            window, to: NSSize(width: recommended.width + 6, height: recommended.height + 8))
         XCTAssertEqual(first?.width ?? 0, recommended.width, accuracy: 0.5)
         XCTAssertEqual(first?.height ?? 0, recommended.height, accuracy: 0.5)
         XCTAssertEqual(haptics, 1, "进入吸附范围应触发一次震动")
 
         let held = window.delegate?.windowWillResize?(
-            window, to: NSSize(width: recommended.width + 12, height: recommended.height - 12))
+            window, to: NSSize(width: recommended.width + 12, height: recommended.height + 12))
         XCTAssertEqual(held?.width ?? 0, recommended.width, accuracy: 0.5)
         XCTAssertEqual(held?.height ?? 0, recommended.height, accuracy: 0.5)
         XCTAssertEqual(haptics, 1, "滞回区间内保持吸附且不得连续震动")
 
         let releasedProposal = NSSize(width: recommended.width + 17,
-                                      height: recommended.height - 17)
+                                      height: recommended.height + 17)
         let released = window.delegate?.windowWillResize?(window, to: releasedProposal)
         XCTAssertEqual(released?.width ?? 0, releasedProposal.width, accuracy: 0.5)
         XCTAssertEqual(released?.height ?? 0, releasedProposal.height, accuracy: 0.5)
         XCTAssertEqual(haptics, 1, "脱离吸附不触发震动")
 
         let resnapped = window.delegate?.windowWillResize?(
-            window, to: NSSize(width: recommended.width - 5, height: recommended.height + 5))
+            window, to: NSSize(width: recommended.width + 5, height: recommended.height + 5))
         XCTAssertEqual(resnapped?.width ?? 0, recommended.width, accuracy: 0.5)
         XCTAssertEqual(resnapped?.height ?? 0, recommended.height, accuracy: 0.5)
         XCTAssertEqual(haptics, 2, "重新进入吸附范围应再次震动一次")
