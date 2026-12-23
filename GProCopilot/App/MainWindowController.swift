@@ -21,10 +21,12 @@ final class MainWindowController: NSObject, MainWindowPresenting {
     private let activateApplication: @MainActor () -> Void
     private let setDockVisible: @MainActor (Bool) -> Void
     private let presenterOverride: (@MainActor (AppState) -> Void)?
+    private let frameController: MainWindowFrameController
 
     init(activateApplication: (@MainActor () -> Void)? = nil,
          setDockVisible: (@MainActor (Bool) -> Void)? = nil,
-         presenterOverride: (@MainActor (AppState) -> Void)? = nil) {
+         presenterOverride: (@MainActor (AppState) -> Void)? = nil,
+         frameController: MainWindowFrameController = .shared) {
         self.activateApplication = activateApplication ?? { NSApp.activate(ignoringOtherApps: true) }
         self.setDockVisible = setDockVisible ?? { visible in
             if visible {
@@ -34,6 +36,7 @@ final class MainWindowController: NSObject, MainWindowPresenting {
             }
         }
         self.presenterOverride = presenterOverride
+        self.frameController = frameController
         super.init()
     }
 
@@ -54,6 +57,7 @@ final class MainWindowController: NSObject, MainWindowPresenting {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        frameController.syncMinimumSize(for: window)
     }
 
     func showSettings() {
@@ -70,10 +74,8 @@ final class MainWindowController: NSObject, MainWindowPresenting {
         return window
     }
 
-    private func makeWindow(for state: AppState) -> NSWindow {
-        let screen = MainWindowGeometry.launchScreen
-        let contentSize = MainWindowGeometry.initialContentSize(for: screen)
-        let minimumContentSize = MainWindowGeometry.minimumContentSize(for: screen)
+    func makeWindow(for state: AppState) -> NSWindow {
+        let contentSize = MainWindowGeometry.initialContentSize()
         let styleMask: NSWindow.StyleMask = [
             .titled, .closable, .miniaturizable, .resizable, .fullSizeContentView
         ]
@@ -96,14 +98,12 @@ final class MainWindowController: NSObject, MainWindowPresenting {
 
         let root = AppRootView()
             .environmentObject(state)
-            .frame(minWidth: minimumContentSize.width,
-                   minHeight: minimumContentSize.height)
         let hosting = NSHostingController(rootView: AnyView(root))
         hosting.sizingOptions = []
         hostingController = hosting
         window.contentViewController = hosting
 
-        MainWindowFrameController.shared.configureIfNeeded(window)
+        frameController.configureIfNeeded(window)
         return window
     }
 }

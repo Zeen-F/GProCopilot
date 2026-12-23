@@ -309,6 +309,153 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(presenter.showMainWindowCalls, 1)
     }
 
+    func testMainWindowControllerAppliesMinimumContentSizeAndClampsRestoredFrame() {
+        let defaults = makeDefaults()
+        let smallSavedFrame = NSRect(x: 120, y: 120, width: 320, height: 240)
+        defaults.set(NSStringFromRect(smallSavedFrame), forKey: AppPreferenceKey.windowFrame)
+        let (logger, _) = try! makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        let frameController = MainWindowFrameController(defaults: defaults)
+        let controller = MainWindowController(
+            activateApplication: {},
+            setDockVisible: { _ in },
+            frameController: frameController
+        )
+
+        let window = controller.makeWindow(for: state)
+        let expectedContent = MainWindowGeometry.minimumContentSize(
+            for: MainWindowGeometry.launchScreen)
+
+        XCTAssertEqual(expectedContent, CGSize(width: 900, height: 620))
+        XCTAssertEqual(window.contentMinSize.width, expectedContent.width, accuracy: 0.5)
+        XCTAssertEqual(window.contentMinSize.height, expectedContent.height, accuracy: 0.5)
+        XCTAssertEqual(window.minSize.width, expectedContent.width, accuracy: 0.5)
+        XCTAssertEqual(window.minSize.height, expectedContent.height, accuracy: 0.5)
+
+        let restoredContent = window.contentRect(forFrameRect: window.frame).size
+        XCTAssertGreaterThanOrEqual(restoredContent.width + 0.5, expectedContent.width,
+                                    "过小的历史 frame 恢复后必须钳制到最小宽度")
+        XCTAssertGreaterThanOrEqual(restoredContent.height + 0.5, expectedContent.height,
+                                    "过小的历史 frame 恢复后必须钳制到最小高度")
+    }
+
+    func testMainWindowResizeDelegateClampsMinimumThroughCloseDelegateForwarding() {
+        let defaults = makeDefaults()
+        defaults.set(NSStringFromRect(NSRect(x: 120, y: 120, width: 1400, height: 850)),
+                     forKey: AppPreferenceKey.windowFrame)
+        let (logger, _) = try! makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        let presenter = LaunchTestPresenter()
+        let environment = makeEnvironment(state: state, presenter: presenter, mode: .manual)
+        let lifecycle = AppLifecycleDelegate(environment: environment)
+        let controller = MainWindowController(
+            activateApplication: {},
+            setDockVisible: { _ in },
+            frameController: MainWindowFrameController(defaults: defaults)
+        )
+
+        withExtendedLifetime(lifecycle) {
+            let window = controller.makeWindow(for: state)
+            XCTAssertTrue(window.delegate is MainWindowCloseDelegate,
+                          "缩放代理应挂在窗口上，并由 close delegate 包装转发")
+
+            let result = window.delegate?.windowWillResize?(
+                window, to: NSSize(width: 400, height: 300))
+            let visibleFrame = MainWindowGeometry.visibleFrame(for: window)
+            let minimum = MainWindowGeometry.minimumFrameSize(
+                for: window, visibleFrame: visibleFrame)
+            XCTAssertNotNil(result)
+            XCTAssertEqual(result?.width ?? 0, minimum.width, accuracy: 0.5)
+            XCTAssertEqual(result?.height ?? 0, minimum.height, accuracy: 0.5)
+            XCTAssertEqual(minimum.width, 900, accuracy: 0.5)
+            XCTAssertEqual(minimum.height, 620, accuracy: 0.5)
+        }
+    }
+
+    func testMainWindowResizeDelegateSnapsDuringLiveResizeAndFiresHapticOnce() {
+        let defaults = makeDefaults()
+        defaults.set(NSStringFromRect(NSRect(x: 120, y: 120, width: 1000, height: 700)),
+                     forKey: AppPreferenceKey.windowFrame)
+        let (logger, _) = try! makeLogger()
+        let state = AppState(session: RecordingMonitorSession(),
+                             defaults: defaults,
+                             logger: logger)
+        var haptics = 0
+        var isLiveResize = false
+        let frameController = MainWindowFrameController(
+            defaults: defaults,
+            hapticFeedback: { haptics += 1 },
+            isLiveResizeProvider: { _ in isLiveResize }
+        )
+        let controller = MainWindowController(
+            activateApplication: {},
+            setDockVisible: { _ in },
+            frameController: frameController
+        )
+        let window = controller.makeWindow(for: state)
+        let visibleFrame = MainWindowGeometry.visibleFrame(for: window)
+        let recommended = MainWindowGeometry.recommendedFrameSize(
+            for: window, visibleFrame: visibleFrame)
+        XCTAssertGreaterThan(abs(window.frame.width - recommended.width), 50)
+        XCTAssertGreaterThan(abs(window.frame.height - recommended.height), 50)
+
+        isLiveResize = true
+        let start = Notification(name: NSWindow.willStartLiveResizeNotification, object: window)
+        window.delegate?.windowWillStartLiveResize?(start)
+
+        let first = window.delegate?.windowWillResize?(
+            window, to: NSSize(width: recommended.width - 6, height: recommended.height - 8))
+        XCTAssertEqual(first?.width ?? 0, recommended.width, accuracy: 0.5)
+        XCTAssertEqual(first?.height ?? 0, recommended.height, accuracy: 0.5)
+        XCTAssertEqual(haptics, 1, "进入吸附范围应触发一次震动")
+
+        let held = window.delegate?.windowWillResize?(
+            window, to: NSSize(width: recommended.width + 12, height: recommended.height - 12))
+        XCTAssertEqual(held?.width ?? 0, recommended.width, accuracy: 0.5)
+        XCTAssertEqual(held?.height ?? 0, recommended.height, accuracy: 0.5)
+        XCTAssertEqual(haptics, 1, "滞回区间内保持吸附且不得连续震动")
+
+        let releasedProposal = NSSize(width: recommended.width + 17,
+                                      height: recommended.height - 17)
+        let released = window.delegate?.windowWillResize?(window, to: releasedProposal)
+        XCTAssertEqual(released?.width ?? 0, releasedProposal.width, accuracy: 0.5)
+        XCTAssertEqual(released?.height ?? 0, releasedProposal.height, accuracy: 0.5)
+        XCTAssertEqual(haptics, 1, "脱离吸附不触发震动")
+
+        let resnapped = window.delegate?.windowWillResize?(
+            window, to: NSSize(width: recommended.width - 5, height: recommended.height + 5))
+        XCTAssertEqual(resnapped?.width ?? 0, recommended.width, accuracy: 0.5)
+        XCTAssertEqual(resnapped?.height ?? 0, recommended.height, accuracy: 0.5)
+        XCTAssertEqual(haptics, 2, "重新进入吸附范围应再次震动一次")
+
+        let end = Notification(name: NSWindow.didEndLiveResizeNotification, object: window)
+        window.delegate?.windowDidEndLiveResize?(end)
+    }
+
+    func testMinimumFrameClampingExpandsSmallFrameAndKeepsItVisible() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minimum = CGSize(width: 900, height: 620)
+        let small = NSRect(x: 100, y: 100, width: 320, height: 240)
+
+        let clamped = MainWindowGeometry.clampedToMinimumFrame(
+            small, minimumFrameSize: minimum, in: visible)
+
+        XCTAssertEqual(clamped.width, minimum.width)
+        XCTAssertEqual(clamped.height, minimum.height)
+        XCTAssertTrue(visible.contains(clamped))
+
+        let overflowing = NSRect(x: 800, y: 600, width: 320, height: 240)
+        let fitted = MainWindowGeometry.clampedToMinimumFrame(
+            overflowing, minimumFrameSize: minimum, in: visible)
+        XCTAssertEqual(fitted.width, minimum.width)
+        XCTAssertEqual(fitted.height, minimum.height)
+        XCTAssertTrue(visible.contains(fitted))
+    }
+
     func testMainWindowControllerRoutesShowAndSettings() {
         let defaults = makeDefaults()
         let (logger, _) = try! makeLogger()
@@ -683,5 +830,141 @@ final class AppLifecycleTests: XCTestCase {
                               encoding: .utf8)
         XCTAssertTrue(text.contains("flush-on-terminate"),
                       "applicationWillTerminate 必须同步 flush 日志")
+    }
+}
+
+
+final class WindowResizeSnapperTests: XCTestCase {
+    private let target = CGSize(width: 1200, height: 780)
+
+    func testMinimumWindowSizeUsesFullSizeContentViewFrameSemantics() {
+        let normal = MainWindowGeometry.minimumContentSize(
+            forVisibleFrame: NSRect(x: 0, y: 0, width: 1512, height: 949))
+        XCTAssertEqual(normal, CGSize(width: 900, height: 620))
+
+        let smallScreen = MainWindowGeometry.minimumContentSize(
+            forVisibleFrame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        XCTAssertEqual(smallScreen, CGSize(width: 800, height: 500))
+    }
+
+    func testSnapsWithinEnterThresholdOnBothAxes() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: CGSize(width: 1000, height: 600), targetSize: target)
+
+        let result = snapper.process(
+            proposedSize: CGSize(width: target.width - 10, height: target.height + 7),
+            targetSize: target,
+            bypassSnap: false)
+
+        XCTAssertEqual(result.size, target)
+        XCTAssertTrue(result.didSnap)
+        XCTAssertTrue(snapper.isWidthSnapped)
+        XCTAssertTrue(snapper.isHeightSnapped)
+    }
+
+    func testHoldsSnapInsideHysteresisWithoutRetriggering() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: CGSize(width: 1000, height: 600), targetSize: target)
+        let first = snapper.process(
+            proposedSize: CGSize(width: target.width - 5, height: target.height - 5),
+            targetSize: target,
+            bypassSnap: false)
+        XCTAssertTrue(first.didSnap)
+        XCTAssertEqual(first.size, target)
+
+        let held = snapper.process(
+            proposedSize: CGSize(width: target.width + 15, height: target.height - 15),
+            targetSize: target,
+            bypassSnap: false)
+
+        XCTAssertEqual(held.size, target)
+        XCTAssertFalse(held.didSnap)
+        XCTAssertTrue(snapper.isWidthSnapped)
+        XCTAssertTrue(snapper.isHeightSnapped)
+    }
+
+    func testReleasesBeyondReleaseThresholdThenResnapsWithSingleTrigger() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: CGSize(width: 1000, height: 600), targetSize: target)
+        let first = snapper.process(
+            proposedSize: CGSize(width: target.width - 8, height: target.height - 8),
+            targetSize: target,
+            bypassSnap: false)
+        XCTAssertTrue(first.didSnap)
+
+        let releasedSize = CGSize(width: target.width + 17, height: target.height - 17)
+        let released = snapper.process(proposedSize: releasedSize,
+                                       targetSize: target,
+                                       bypassSnap: false)
+        XCTAssertEqual(released.size, releasedSize)
+        XCTAssertFalse(released.didSnap)
+        XCTAssertFalse(snapper.isWidthSnapped)
+        XCTAssertFalse(snapper.isHeightSnapped)
+
+        let resnapped = snapper.process(
+            proposedSize: CGSize(width: target.width + 9, height: target.height + 9),
+            targetSize: target,
+            bypassSnap: false)
+        XCTAssertEqual(resnapped.size, target)
+        XCTAssertTrue(resnapped.didSnap)
+        XCTAssertTrue(snapper.isWidthSnapped)
+        XCTAssertTrue(snapper.isHeightSnapped)
+    }
+
+    func testBeginAtTargetAvoidsFalseSnapWhenDraggingAway() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: target, targetSize: target)
+        XCTAssertTrue(snapper.isWidthSnapped)
+        XCTAssertTrue(snapper.isHeightSnapped)
+
+        let leaving = snapper.process(
+            proposedSize: CGSize(width: target.width - 5, height: target.height - 5),
+            targetSize: target,
+            bypassSnap: false)
+        XCTAssertEqual(leaving.size, target)
+        XCTAssertFalse(leaving.didSnap)
+
+        let awaySize = CGSize(width: target.width - 17, height: target.height - 17)
+        let away = snapper.process(proposedSize: awaySize,
+                                   targetSize: target,
+                                   bypassSnap: false)
+        XCTAssertEqual(away.size, awaySize)
+        XCTAssertFalse(away.didSnap)
+    }
+
+    func testBypassSnapResetsStateAndReturnsProposedSize() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: CGSize(width: 1000, height: 600), targetSize: target)
+        let snapped = snapper.process(
+            proposedSize: CGSize(width: target.width - 4, height: target.height - 4),
+            targetSize: target,
+            bypassSnap: false)
+        XCTAssertTrue(snapped.didSnap)
+
+        let proposed = CGSize(width: target.width - 2, height: target.height - 2)
+        let bypassed = snapper.process(proposedSize: proposed,
+                                       targetSize: target,
+                                       bypassSnap: true)
+
+        XCTAssertEqual(bypassed.size, proposed)
+        XCTAssertFalse(bypassed.didSnap)
+        XCTAssertFalse(snapper.isWidthSnapped)
+        XCTAssertFalse(snapper.isHeightSnapped)
+    }
+
+    func testSnapsAxesIndependently() {
+        var snapper = WindowResizeSnapper()
+        snapper.begin(currentSize: CGSize(width: 1000, height: 600), targetSize: target)
+
+        let result = snapper.process(
+            proposedSize: CGSize(width: target.width - 4, height: target.height - 40),
+            targetSize: target,
+            bypassSnap: false)
+
+        XCTAssertEqual(result.size.width, target.width)
+        XCTAssertEqual(result.size.height, target.height - 40)
+        XCTAssertTrue(result.didSnap)
+        XCTAssertTrue(snapper.isWidthSnapped)
+        XCTAssertFalse(snapper.isHeightSnapped)
     }
 }
