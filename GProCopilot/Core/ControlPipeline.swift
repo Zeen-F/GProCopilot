@@ -210,6 +210,10 @@ actor ControlPipeline {
     /// `session.setVolume` 的串行闸门：旧的被取消任务仍可能在途，新任务必须等待其返回。
     private var volumeCommitInFlight = false
     private var volumeCommitWaiters: [CheckedContinuation<Void, Never>] = []
+    /// 取消静音后的延迟回读任务：固件/Agent 可能异步恢复音量，而 Agent 回声被屏蔽时靠它同步 UI。
+    private var unmuteReadbackTask: Task<Void, Never>?
+    private var unmuteReadbackToken: UInt64 = 0
+    private var unmuteReadbackDelayNanoseconds: UInt64 = 250_000_000
 
     private struct VolumeWriteRequest {
         let id: UInt64
@@ -254,6 +258,11 @@ actor ControlPipeline {
         vrrPictureRestoreRetryNanoseconds = nanoseconds
     }
 
+    /// 配置取消静音后的延迟回读窗口；单元测试可缩短以覆盖异步回读路径。
+    func configureUnmuteReadbackDelay(_ nanoseconds: UInt64) {
+        unmuteReadbackDelayNanoseconds = nanoseconds
+    }
+
     private var snapshotSubscribers: [UUID: AsyncStream<MonitorSnapshot>.Continuation] = [:]
     private var eventSubscribers: [UUID: AsyncStream<PipelineEvent>.Continuation] = [:]
     private var confirmedStateSubscribers: [UUID: AsyncStream<SavedDeviceControlState>.Continuation] = [:]
@@ -269,6 +278,7 @@ actor ControlPipeline {
     deinit {
         sessionListenerTask?.cancel()
         vrrPictureRestoreTask?.cancel()
+        unmuteReadbackTask?.cancel()
         for task in coalescedTasks.values { task.cancel() }
     }
 
@@ -587,8 +597,15 @@ actor ControlPipeline {
         }
     }
 
+    private func cancelUnmuteReadback() {
+        unmuteReadbackToken &+= 1
+        unmuteReadbackTask?.cancel()
+        unmuteReadbackTask = nil
+    }
+
     private func cancelAllCoalesced() {
         volumeDrainGeneration &+= 1
+        cancelUnmuteReadback()
         for task in coalescedTasks.values { task.cancel() }
         coalescedTasks.removeAll()
         coalescedBaselines.removeAll()
@@ -738,6 +755,7 @@ actor ControlPipeline {
     func setVolume(_ value: Int, debounceMs: UInt64 = 0,
                    notifySnapshot: Bool = true) async throws {
         try await validateWriteGate()
+        cancelUnmuteReadback()
         let clamped = min(max(value, 0), 100)
         // 合并窗口内后续写入看不到首次的静音状态：乐观更新已把 muted 置为 false，
         // 必须沿用基线，否则最终提交会丢掉“拖动音量即取消静音”的意图。
@@ -870,6 +888,10 @@ actor ControlPipeline {
 
     func setMuted(_ muted: Bool) async throws {
         try await validateWriteGate()
+        cancelUnmuteReadback()
+        // 同步递增 muted 与 volume 版本：既让确认体/延迟回读可以更新音量，
+        // 又让取消静音之前发起的慢 refresh(.audio) 因版本过期而被丢弃。
+        let capturedEpoch = sessionEpoch
         volumeDrainGeneration &+= 1
         coalescedTasks[.volume]?.cancel()
         coalescedTasks.removeValue(forKey: .volume)
@@ -877,18 +899,79 @@ actor ControlPipeline {
         pendingWriteVersions.removeValue(forKey: .volume)
         pendingWriteVersions.removeValue(forKey: .muted)
         pendingVolumeRequest = nil
-        let (ver, prev) = bumpVersion(for: [.muted])
+        let (ver, prev) = bumpVersion(for: [.muted, .volume])
         applyOptimistic([.muted: .bool(muted)])
         do {
             let confirmed = try await session.setMuted(muted)
-            if let m = confirmed.muted {
-                applyReadback([.muted: .bool(m)], expectedVersions: [.muted: ver])
+            var updates: [MonitorField: MonitorValue] = [:]
+            if let m = confirmed.muted { updates[.muted] = .bool(m) }
+            if let v = confirmed.volume { updates[.volume] = .int(v) }
+            if !updates.isEmpty {
+                applyReadback(updates,
+                              expectedVersions: [.muted: ver, .volume: ver],
+                              epoch: capturedEpoch)
+            }
+            if muted == false {
+                scheduleUnmuteReadback(epoch: capturedEpoch,
+                                       mutedVersion: ver,
+                                       volumeVersion: ver)
             }
         } catch {
             rollback(prev, version: ver)
             emit(.log("静音写入失败：\(error.localizedDescription)"))
             throw ControlError.writeFailed(error.localizedDescription)
         }
+    }
+
+    private func scheduleUnmuteReadback(epoch: UInt64,
+                                        mutedVersion: UInt64,
+                                        volumeVersion: UInt64) {
+        let delay = unmuteReadbackDelayNanoseconds
+        unmuteReadbackToken &+= 1
+        let token = unmuteReadbackToken
+        unmuteReadbackTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard let self else { return }
+            await self.runUnmuteReadback(epoch: epoch,
+                                         mutedVersion: mutedVersion,
+                                         volumeVersion: volumeVersion)
+            await self.finishUnmuteReadback(token: token)
+        }
+    }
+
+    private func finishUnmuteReadback(token: UInt64) {
+        guard unmuteReadbackToken == token else { return }
+        unmuteReadbackTask = nil
+    }
+
+    private func isUnmuteReadbackCurrent(epoch: UInt64,
+                                         mutedVersion: UInt64,
+                                         volumeVersion: UInt64) -> Bool {
+        !Task.isCancelled
+            && sessionEpoch == epoch
+            && fieldVersions[.muted] == mutedVersion
+            && fieldVersions[.volume] == volumeVersion
+    }
+
+    private func runUnmuteReadback(epoch: UInt64,
+                                   mutedVersion: UInt64,
+                                   volumeVersion: UInt64) async {
+        guard isUnmuteReadbackCurrent(epoch: epoch,
+                                      mutedVersion: mutedVersion,
+                                      volumeVersion: volumeVersion) else { return }
+        guard let state = try? await session.fetchState() else { return }
+        guard isUnmuteReadbackCurrent(epoch: epoch,
+                                      mutedVersion: mutedVersion,
+                                      volumeVersion: volumeVersion) else { return }
+        var updates: [MonitorField: MonitorValue] = [:]
+        if let volume = state.volume { updates[.volume] = .int(volume) }
+        if let muted = state.muted { updates[.muted] = .bool(muted) }
+        guard !updates.isEmpty else { return }
+        applyReadback(updates,
+                      expectedVersions: [.muted: mutedVersion, .volume: volumeVersion],
+                      epoch: epoch)
     }
 
     // MARK: - 声音与 USB-C

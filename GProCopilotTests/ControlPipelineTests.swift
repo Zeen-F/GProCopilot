@@ -24,6 +24,9 @@ final class ControlPipelineTests: XCTestCase {
         func setApplyJniWrites(_ value: Bool) { applyJniWrites = value }
         var deviceStateResponse = MonitorDeviceState(volume: 40, muted: false, backlight: 60)
         func setDeviceStateResponse(_ value: MonitorDeviceState) { deviceStateResponse = value }
+        var muteResponse: MonitorDeviceState?
+        func setMuteResponse(_ value: MonitorDeviceState?) { muteResponse = value }
+        var fetchStateCalls = 0
         var failNextWrite = false
         var jniSetCalls: [(String, Int, Int)] = []
         var colorGainsCalls: [(Int, Int, Int)] = []
@@ -120,8 +123,10 @@ final class ControlPipelineTests: XCTestCase {
         func ping() async throws -> TimeInterval { 0.005 }
 
         func fetchState() async throws -> MonitorDeviceState {
+            fetchStateCalls += 1
+            let captured = deviceStateResponse
             if readDelayNs > 0 { try? await Task.sleep(nanoseconds: readDelayNs) }
-            return deviceStateResponse
+            return captured
         }
 
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState {
@@ -148,6 +153,7 @@ final class ControlPipelineTests: XCTestCase {
                 failNextWrite = false
                 throw MonitorSessionError.commandFailed("mute failed")
             }
+            if let muteResponse { return muteResponse }
             return MonitorDeviceState(volume: nil, muted: muted, backlight: nil)
         }
 
@@ -609,6 +615,171 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertTrue(jniCalls.contains {
             $0.0 == "g_video__clr_temp" && $0.1 == 0 && $0.2 == 3
         }, "合并后最终提交仍须切换到自定义色温")
+    }
+
+    // MARK: - 取消静音后的音量回读（#31）
+
+    func testUnmuteAppliesConfirmedVolumeImmediately() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(5_000_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initial = await pipeline.snapshot
+        XCTAssertEqual(initial.volume, 0)
+        XCTAssertEqual(initial.muted, true)
+
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 64, muted: false, backlight: nil))
+        try await pipeline.setMuted(false)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 64, "取消静音确认体携带的音量应立即反映到快照")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testUnmuteReadbackFetchesVolumeWhenConfirmationOmitsIt() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 72, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let afterConfirm = await pipeline.snapshot
+        XCTAssertEqual(afterConfirm.volume, 0, "确认体未携带音量时先保留原值")
+
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = afterConfirm
+        while snapshot.volume != 72 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 72, "延迟 fetchState 应补回设备异步恢复的音量")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testUnmuteReadbackOverridesStaleVolumeFromConfirmation() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        // 确认体携带的仍是旧值（如 0），随后延迟回读才拿到真实恢复值。
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 58, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 0, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = await pipeline.snapshot
+        while snapshot.volume != 58 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 58, "延迟回读应覆盖确认体中携带的旧音量")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testSetVolumeCancelsPendingUnmuteReadback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(60_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let readsBefore = await session.fetchStateCalls
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 88, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        try await pipeline.setVolume(30)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 30, "新的 setVolume 不得被旧的延迟回读覆盖")
+        XCTAssertEqual(snapshot.muted, false)
+        let readsAfter = await session.fetchStateCalls
+        XCTAssertEqual(readsAfter, readsBefore, "setVolume 应直接取消待执行的延迟回读")
+    }
+
+    func testRemuteCancelsPendingUnmuteReadback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(60_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let readsBefore = await session.fetchStateCalls
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 88, muted: false, backlight: 60))
+
+        try await pipeline.setMuted(false)
+        try await pipeline.setMuted(true)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.muted, true, "再次静音后旧回读不得把状态改回非静音")
+        XCTAssertEqual(snapshot.volume, 0, "旧回读不得写入延迟恢复的音量")
+        let readsAfter = await session.fetchStateCalls
+        XCTAssertEqual(readsAfter, readsBefore, "再次 setMuted 应直接取消待执行的延迟回读")
+    }
+
+    func testSlowAudioRefreshStartedBeforeUnmuteCannotOverwriteRestoredVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        // 先在静音旧状态下发起一个慢 refresh(.audio)，它会在 150ms 后返回旧音量 0。
+        await session.setReadDelay(150_000_000)
+        let slowRefresh = Task { await pipeline.refresh(.audio) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // 设备音量已异步恢复；让后续延迟回读立即读取到新状态。
+        await session.setReadDelay(0)
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 72, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = await pipeline.snapshot
+        while snapshot.volume != 72 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 72, "延迟回读应先拿到恢复后的真实音量")
+
+        await slowRefresh.value
+        let final = await pipeline.snapshot
+        XCTAssertEqual(final.volume, 72, "取消静音前发起的慢刷新不得把旧音量覆盖回来")
+        XCTAssertEqual(final.muted, false)
     }
 
     private func waitForVolumeCalls(_ session: FakeSession, count: Int) async throws {

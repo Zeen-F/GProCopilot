@@ -752,7 +752,17 @@ final class InputCoordinator: ObservableObject {
         showLevelHUD(MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next), "静音",
                      next ? 0 : MediaKeyLevels.fraction(currentVolume),
                      next ? "静音" : "\(currentVolume)%")
-        performWrite { [self] in try await pipeline.setMuted(next) }
+        performWrite { [self] in
+            try await pipeline.setMuted(next)
+            guard !next else { return }
+            // 显示器固件/Android AudioManager 可能在取消静音后才异步恢复音量，
+            // 确认后的真实音量与按键瞬间展示值不同时补刷一次 HUD。
+            let snapshot = await pipeline.snapshot
+            guard snapshot.muted == false, let volume = snapshot.volume,
+                  volume != currentVolume else { return }
+            showLevelHUD(MediaKeyLevels.volumeSymbol(value: volume, muted: false), "静音",
+                         MediaKeyLevels.fraction(volume), "\(volume)%")
+        }
     }
 
     private static func normalizedStep(_ value: Int) -> Int {

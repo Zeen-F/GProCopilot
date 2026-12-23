@@ -291,6 +291,55 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(probes, 1)
     }
 
+    func testUnmuteRefreshesHUDWithConfirmedVolume() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 75, muted: false, backlight: nil))
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.muted = true
+        snapshot.volume = 40
+        coord.snapshotProvider = { snapshot }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.mute)
+
+        let deadline = Date().addingTimeInterval(2)
+        while hud.count < 2 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(hud.count, 2, "取消静音后恢复音量不同于按键展示值时应补刷 HUD")
+        XCTAssertEqual(hud.first?.3, "40%")
+        XCTAssertEqual(hud.last?.0, "speaker.wave.3.fill")
+        XCTAssertEqual(hud.last?.2 ?? -1, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(hud.last?.3, "75%")
+    }
+
+    func testUnmuteKeepsSingleHUDWhenConfirmedVolumeMatches() async {
+        let session = RecordingMonitorSession()
+        await session.setConnected()
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: nil))
+        let pipeline = ControlPipeline(session: session)
+        let coord = InputCoordinator(pipeline: pipeline, defaults: defaults())
+        coord.canControlProvider = { true }
+        var snapshot = MonitorSnapshot.empty
+        snapshot.muted = true
+        snapshot.volume = 40
+        coord.snapshotProvider = { snapshot }
+        var hud: [(String, String, Double, String)] = []
+        coord.showLevelHUD = { hud.append(($0, $1, $2, $3)) }
+
+        await coord.handleMediaKeyTrigger(.mute)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(hud.count, 1)
+    }
+
     func testExternalOnlyBrightnessKeyUsesExternalTargetAndHUD() async {
         let session = RecordingMonitorSession()
         await session.setConnected()
