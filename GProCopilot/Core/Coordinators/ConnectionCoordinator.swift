@@ -52,9 +52,20 @@ final class ConnectionCoordinator: ObservableObject {
 
     let session: MonitorSessionProtocol
     let defaultPort: Int
-    var onLog: ((LogLevel, String) -> Void)?
+    var onLog: ((LogLevel, String) -> Void)? {
+        didSet { flushPendingLogs() }
+    }
     var onAttachmentChanged: ((Bool) -> Void)?
     var onConnected: (() -> Void)?
+
+    private(set) var lastSleepAt: Date?
+    private(set) var lastWakeAt: Date?
+    private(set) var lastConnectedAt: Date?
+    private(set) var lastDisconnectedAt: Date?
+    private(set) var lastNetworkPathSatisfied: Bool?
+    private(set) var lastNetworkPathInterfaces: String?
+    /// 最近一次连接/恢复/会话失败采集到的结构化详情，供日志导出头部展示。
+    private(set) var lastFailureDetail: DiagnosticErrorDetail?
 
     private let credentialsStore: AgentCredentialsStore
     private let defaults: UserDefaults
@@ -70,16 +81,28 @@ final class ConnectionCoordinator: ObservableObject {
     private let networkMonitorEnabled: Bool
     private let networkReconnectDebounce: Duration
     private let reconnectBackoff: [Duration]
+    private let reconnectJitter: @Sendable (Duration) -> Duration
+    private let reconnectSleeper: @Sendable (Duration) async throws -> Void
+    private let livenessTimeout: Duration
+    private let now: () -> Date
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "com.silencelee.gprocopilot.networkpath")
     private var isMonitoringNetwork = false
     private var hasReceivedInitialPath = false
     private var sessionTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
-    /// 自动/网络恢复共用同一个待执行任务与退避计数，避免两条路径互相打断。
+    /// 自动/网络恢复共用同一条重连管道，使用代次隔离旧任务。
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectEpoch: UInt64 = 0
+    private var reconnectInFlightEpoch: UInt64?
     private var reconnectAttempt = 0
-    private var isAttemptingAutomaticReconnect = false
+    private var pendingNetworkRestore = false
+    private var hasLoggedCappedBackoff = false
+    private var hasLoggedAutomaticFailureDetail = false
+    private var nonRetryableFailureDetail: DiagnosticErrorDetail?
+    private var pathValidationTask: Task<Void, Never>?
+    private var pendingLogs: [(LogLevel, String)] = []
+    private var didLogInitialAttachment = false
     private var workflowGeneration: UInt64 = 0
     /// 同一时间最多执行一个自动升级流程；失败过的目标/版本在手动重试或重启前不再重复触发。
     private var isAgentUpgradeInProgress = false
@@ -112,12 +135,18 @@ final class ConnectionCoordinator: ObservableObject {
         cableTargets[key] ?? cableValues?[key]
     }
 
-    func adjustCable(_ key: CableParameter, direction: Int, media: Bool = false) {
+    func adjustCable(_ key: CableParameter, direction: Int, mediaStep: Int? = nil) {
         guard key == .brightness || key == .contrast, let value = cableValue(key),
               let scale = cableValues?.readings[key], wiredControlAvailable else { return }
-        let target = media && scale.maximum >= 16
-            ? MediaKeyLevels.target(current: value, direction: direction, range: 1...100)
-            : scale.shortcut(from: value, direction: direction)
+        let target: Int
+        if let mediaStep {
+            let next = MediaKeyLevels.target(current: value, direction: direction, range: 1...100,
+                                             customStep: mediaStep)
+            target = scale.at(next)?.percent == value && next != value
+                ? scale.step(from: value, direction: direction) : next
+        } else {
+            target = scale.shortcut(from: value, direction: direction)
+        }
         setCable(key, target: target, hud: true)
     }
 
@@ -333,7 +362,21 @@ final class ConnectionCoordinator: ObservableObject {
          restoreAdbDisabledHandler: RestoreAdbDisabledHandler? = nil,
          networkMonitorEnabled: Bool = true,
          networkReconnectDebounce: Duration = .milliseconds(1500),
-         reconnectBackoff: [Duration] = [.seconds(3), .seconds(8), .seconds(20)]) {
+         reconnectBackoff: [Duration] = [.seconds(3), .seconds(8), .seconds(20),
+                                         .seconds(60), .seconds(120)],
+         reconnectJitter: @escaping @Sendable (Duration) -> Duration = { delay in
+             let components = delay.components
+             let ms = Int(components.seconds * 1_000)
+                 + Int(components.attoseconds / 1_000_000_000_000_000)
+             guard ms > 0 else { return delay }
+             let factor = Double.random(in: 0.9...1.1)
+             return .milliseconds(max(0, Int((Double(ms) * factor).rounded())))
+         },
+         reconnectSleeper: @escaping @Sendable (Duration) async throws -> Void = {
+             try await Task.sleep(for: $0)
+         },
+         livenessTimeout: Duration = .seconds(1.8),
+         now: @escaping () -> Date = Date.init) {
         self.session = session
         self.credentialsStore = credentialsStore
         self.defaults = defaults
@@ -342,6 +385,10 @@ final class ConnectionCoordinator: ObservableObject {
         self.networkMonitorEnabled = networkMonitorEnabled
         self.networkReconnectDebounce = networkReconnectDebounce
         self.reconnectBackoff = reconnectBackoff
+        self.reconnectJitter = reconnectJitter
+        self.reconnectSleeper = reconnectSleeper
+        self.livenessTimeout = livenessTimeout
+        self.now = now
 
         let activeProvisioner = provisioner ?? AdbProvisioner()
         self.discoverHandler = discoverHandler ?? {
@@ -374,7 +421,12 @@ final class ConnectionCoordinator: ObservableObject {
             activeProvisioner.setAdbEnabledViaShell(host: host, enabled: false)
         }
 
-        self.savedMonitor = MonitorConnectionPreferences.load(from: defaults)
+        var initialLogs: [(LogLevel, String)] = []
+        let loadedMonitor = MonitorConnectionPreferences.load(from: defaults) { error in
+            initialLogs.append((.warn, "读取已保存显示器配置失败：\(error.localizedDescription)"))
+        }
+        self.savedMonitor = loadedMonitor
+        self.pendingLogs = initialLogs
         refreshAttachmentState()
         rebuildActiveMonitorProfileCache()
     }
@@ -385,6 +437,7 @@ final class ConnectionCoordinator: ObservableObject {
         sessionTask?.cancel()
         reconnectTask?.cancel()
         saleNameRefreshTask?.cancel()
+        pathValidationTask?.cancel()
         if isMonitoringNetwork {
             pathMonitor.cancel()
         }
@@ -395,6 +448,8 @@ final class ConnectionCoordinator: ObservableObject {
 
     /// 启动对底层会话状态与 macOS 显示器插拔事件的监听。
     func start() async {
+        flushPendingLogs()
+        logInitialAttachmentIfNeeded()
         if sessionTask == nil {
             let stream = await session.subscribe()
             // 先同步应用当前状态，再开始消费后续变化；顺序确定，不受调度影响。
@@ -430,40 +485,77 @@ final class ConnectionCoordinator: ObservableObject {
         hasReceivedInitialPath = false
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
+            let interfaces = path.availableInterfaces
+                .map { "\($0.name)(\($0.type))" }
+                .joined(separator: ",")
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastNetworkPathSatisfied = satisfied
+                self.lastNetworkPathInterfaces = interfaces
                 // 启动时的首个回调只是当前基线；启动恢复已由 AppState 发起。
                 guard self.hasReceivedInitialPath else {
                     self.hasReceivedInitialPath = true
                     return
                 }
-                self.handleNetworkPathUpdate(isSatisfied: satisfied)
+                self.handleNetworkPathUpdate(isSatisfied: satisfied,
+                                             interfaceSummary: interfaces)
             }
         }
         pathMonitor.start(queue: pathQueue)
     }
 
     /// 网络路径变化的内部入口（测试可直接调用）。
-    func handleNetworkPathUpdate(isSatisfied: Bool) {
+    func handleNetworkPathUpdate(isSatisfied: Bool, interfaceSummary: String = "") {
+        lastNetworkPathSatisfied = isSatisfied
+        lastNetworkPathInterfaces = interfaceSummary
+        emitLog(.info, "网络路径变化 satisfied=\(isSatisfied) interfaces=[\(interfaceSummary)]")
         guard isSatisfied else {
+            pathValidationTask?.cancel()
+            pathValidationTask = nil
+            pendingNetworkRestore = false
+            reconnectEpoch &+= 1
             reconnectTask?.cancel()
             reconnectTask = nil
             return
         }
-        guard savedMonitor != nil,
-              !isConnected,
-              !isSetupInProgress,
-              !isAttemptingAutomaticReconnect else { return }
+
+        guard savedMonitor != nil else { return }
+
+        if reconnectInFlightEpoch != nil {
+            // 断网取消与网络恢复并发：标记待重连，旧任务退出后立即补排新一轮。
+            pendingNetworkRestore = true
+            reconnectEpoch &+= 1
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            return
+        }
+
+        if isConnected {
+            // Wi-Fi 切换/休眠切网：对现有会话做一次防抖的短超时 ping 验证。
+            schedulePathValidation()
+            return
+        }
+        guard !isSetupInProgress else { return }
+        guard nonRetryableFailureDetail == nil else {
+            emitLog(.info, "网络已恢复，但存在不可重试错误，保持停止自动重连")
+            return
+        }
 
         // 网络变化是新的连接机会：重新开始退避链，并防抖恢复一次。
+        reconnectEpoch &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
         reconnectAttempt = 0
-        scheduleReconnect(delay: networkReconnectDebounce,
-                          logMessage: "网络已恢复，自动重连已保存的显示器")
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        emitLog(.info, "网络已恢复，自动重连已保存的显示器")
+        scheduleReconnect(delay: networkReconnectDebounce)
     }
 
     var isConnected: Bool { sessionState.isConnected }
     var capabilities: MonitorCapabilities { sessionState.capabilities }
     var authenticatedEndpoint: AgentEndpoint? { sessionState.endpoint }
+    var currentReconnectAttempt: Int { reconnectAttempt }
 
     /// 当前已验证显示器的稳定身份（用于预设与记忆归属）。
     var currentMonitorIdentity: String? {
@@ -588,26 +680,41 @@ final class ConnectionCoordinator: ObservableObject {
         } catch {
             setupMessage = nil
             setupError = "凭据保存失败：\(error.localizedDescription)"
-            onLog?(.error, "凭据保存失败")
+            emitLog(.error, "凭据保存失败 host=\(host) deviceId=\(AgentCredentials.maskedDeviceId(credentials.deviceId))：\(error.localizedDescription)")
             return
         }
 
         // 3. 建立 v3 会话认证（挑战-响应 + deviceId 强校验）
         setupMessage = "正在连接并验证设备身份..."
+        let connectStartedAt = now()
         let caps: MonitorCapabilities
         do {
             caps = try await session.connect(to: endpoint, credentials: credentials)
         } catch {
-            try? credentialsStore.delete(deviceId: credentials.deviceId)
+            let elapsedMs = max(0, Int(now().timeIntervalSince(connectStartedAt) * 1000))
+            let detail = DiagnosticErrorDetail.from(
+                error: error, stage: .tcpConnect, elapsedMs: elapsedMs)
             guard workflowGeneration == gen else { return }
+            lastFailureDetail = detail
+            if !detail.retryable {
+                nonRetryableFailureDetail = detail
+            }
+            do {
+                try credentialsStore.delete(deviceId: credentials.deviceId)
+            } catch {
+                emitLog(.warn, "清理本次配对凭据失败 deviceId=\(AgentCredentials.maskedDeviceId(credentials.deviceId))：\(error.localizedDescription)")
+            }
             setupMessage = nil
             setupError = error.localizedDescription
-            onLog?(.warn, "连接失败：\(error.localizedDescription)")
+            let elapsed = Self.elapsedField(elapsedMs, detail: detail)
+            emitLog(.error, "连接失败 host=\(host) attempt=0\(elapsed) \(detail.logSummary)：\(error.localizedDescription)")
             return
         }
 
         guard workflowGeneration == gen else { return }
+        let connectedAt = now()
         sessionState = .connected(endpoint, caps)
+        lastConnectedAt = connectedAt
 
         // 4. 持久化 SavedMonitor + EDID 档案
         let edidResult = edidReader()
@@ -625,7 +732,8 @@ final class ConnectionCoordinator: ObservableObject {
             adbSerial: candidate.serial,
             packageName: package,
             profile: profile,
-            saleModelName: previousSameDevice?.saleModelName)
+            saleModelName: previousSameDevice?.saleModelName,
+            lastConnectedAt: connectedAt)
         savedMonitor = record
         MonitorConnectionPreferences.save(record, to: defaults)
         candidates = []
@@ -644,9 +752,15 @@ final class ConnectionCoordinator: ObservableObject {
     // MARK: - 日常无 ADB 重连
 
     @discardableResult
-    func restoreSavedMonitor(forceUpgradeAttempt: Bool = false) async -> SavedRestoreOutcome {
+    func restoreSavedMonitor(forceUpgradeAttempt: Bool = false,
+                             isAutomatic: Bool = false) async -> SavedRestoreOutcome {
         guard !isAgentUpgradeInProgress, !isSetupInProgress else { return .aborted }
         guard let saved = savedMonitor else { return .aborted }
+        if !isAutomatic {
+            // 用户手动重连允许从头尝试，清除此前阻止自动重连的不可重试错误。
+            nonRetryableFailureDetail = nil
+            pendingNetworkRestore = false
+        }
         workflowGeneration &+= 1
         let gen = workflowGeneration
         resetSaleNameRefresh()
@@ -654,6 +768,7 @@ final class ConnectionCoordinator: ObservableObject {
         isSetupInProgress = true
         setupError = nil
         setupMessage = "正在连接已保存的显示器..."
+        let restoreStartedAt = now()
 
         defer {
             if workflowGeneration == gen {
@@ -667,26 +782,26 @@ final class ConnectionCoordinator: ObservableObject {
             endpoint = try AgentEndpoint(host: saved.host, port: saved.port)
         } catch {
             setupError = "已保存的显示器地址无效"
-            onLog?(.warn, "已保存的显示器地址无效")
+            emitLog(.warn, "已保存的显示器地址无效 host=\(saved.host) port=\(saved.port)：\(error.localizedDescription)")
             return .aborted
         }
 
         guard let deviceId = saved.deviceId, !deviceId.isEmpty else {
             setupError = "缺少配对凭据，请重新配置显示器"
-            onLog?(.warn, "缺少配对凭据，请重新配置显示器")
+            emitLog(.warn, "缺少配对凭据 host=\(saved.host)")
             return .aborted
         }
         let credentials: AgentCredentials
         do {
             guard let loaded = try credentialsStore.load(deviceId: deviceId) else {
                 setupError = "缺少配对凭据，请重新配置显示器"
-                onLog?(.warn, "缺少配对凭据，请重新配置显示器")
+                emitLog(.warn, "缺少配对凭据 host=\(saved.host) deviceId=\(AgentCredentials.maskedDeviceId(deviceId))")
                 return .aborted
             }
             credentials = loaded
         } catch {
             setupError = "配对凭据已损坏，请重新配置显示器"
-            onLog?(.error, "配对凭据已损坏，请重新配置显示器")
+            emitLog(.error, "配对凭据读取失败 host=\(saved.host) deviceId=\(AgentCredentials.maskedDeviceId(deviceId))：\(error.localizedDescription)")
             return .aborted
         }
 
@@ -695,8 +810,25 @@ final class ConnectionCoordinator: ObservableObject {
             caps = try await session.connect(to: endpoint, credentials: credentials)
         } catch {
             guard workflowGeneration == gen else { return .aborted }
+            let elapsedMs = max(0, Int(now().timeIntervalSince(restoreStartedAt) * 1000))
+            let detail = DiagnosticErrorDetail.from(
+                error: error, stage: .tcpConnect, elapsedMs: elapsedMs)
+            let attempt = isAutomatic ? max(1, reconnectAttempt) : 0
+            lastFailureDetail = detail
+            if !detail.retryable {
+                nonRetryableFailureDetail = detail
+            }
             setupError = error.localizedDescription
-            onLog?(.warn, "重连显示器失败：\(error.localizedDescription)")
+            if !isAutomatic || !hasLoggedAutomaticFailureDetail {
+                let elapsed = Self.elapsedField(elapsedMs, detail: detail)
+                emitLog(.warn,
+                        "重连显示器失败 host=\(saved.host) attempt=\(attempt)\(elapsed) \(detail.logSummary)：\(error.localizedDescription)")
+                if isAutomatic { hasLoggedAutomaticFailureDetail = true }
+            }
+            if !detail.retryable {
+                emitLog(.warn,
+                        "不可重试的连接错误，已停止自动重连 host=\(saved.host) \(detail.logSummary)")
+            }
             return .failed
         }
 
@@ -781,7 +913,16 @@ final class ConnectionCoordinator: ObservableObject {
         }
 
         guard workflowGeneration == gen else { return .aborted }
+        let connectedAt = now()
         sessionState = .connected(endpoint, effectiveCaps)
+        lastConnectedAt = connectedAt
+        if var record = savedMonitor,
+           record.host == saved.host, record.port == saved.port,
+           record.deviceId == deviceId {
+            record.lastConnectedAt = connectedAt
+            savedMonitor = record
+            MonitorConnectionPreferences.save(record, to: defaults)
+        }
 
         candidates = []
         setupError = nil
@@ -871,7 +1012,11 @@ final class ConnectionCoordinator: ObservableObject {
         await session.disconnect()
         sessionState = .disconnected
         if let pendingDeviceId {
-            try? credentialsStore.delete(deviceId: pendingDeviceId)
+            do {
+                try credentialsStore.delete(deviceId: pendingDeviceId)
+            } catch {
+                emitLog(.warn, "删除配对凭据失败 deviceId=\(AgentCredentials.maskedDeviceId(pendingDeviceId))：\(error.localizedDescription)")
+            }
         }
         savedMonitor = nil
         candidates = []
@@ -930,13 +1075,22 @@ final class ConnectionCoordinator: ObservableObject {
         // 在线时可先通过现有 Agent 会话确认并临时开启网络 ADB；
         // 离线时跳过 RPC，保留纯 ADB 人工救砖路径。
         if isConnected, !deviceId.isEmpty {
-            let raw = (try? await session.getSetting("adb_enabled", namespace: "global")) ?? ""
+            var adbStateUnknown = false
+            let raw: String
+            do {
+                raw = try await session.getSetting("adb_enabled", namespace: "global")
+            } catch {
+                adbStateUnknown = true
+                raw = ""
+                emitLog(.warn,
+                        "卸载前读取显示器网络调试状态（adb_enabled）失败 host=\(saved.host)：\(error.localizedDescription)；按未知状态保守处理")
+            }
             guard workflowGeneration == gen else {
                 logAbandonedUninstall(didTemporarilyEnableAdb: didTemporarilyEnableAdb,
                                       host: saved.host)
                 return
             }
-            if raw.trimmingCharacters(in: .whitespacesAndNewlines) == "0" {
+            if adbStateUnknown || raw.trimmingCharacters(in: .whitespacesAndNewlines) == "0" {
                 // 先持久化补偿意图，再临时开启，避免中途异常退出丢失关闭义务。
                 pendingAdbRestoreStore.mark(deviceId: deviceId, host: saved.host)
                 didTemporarilyEnableAdb = true
@@ -1040,19 +1194,24 @@ final class ConnectionCoordinator: ObservableObject {
                                               host: String,
                                               port: Int,
                                               workflowGeneration: UInt64) async -> Bool {
-        if let credentials = try? credentialsStore.load(deviceId: deviceId),
-           let endpoint = try? AgentEndpoint(host: host, port: UInt16(port)) {
-            let coordinator = makeUpgradeCoordinator()
-            let restored = await coordinator.restorePendingAdbDisabled(
-                workflowGeneration: workflowGeneration,
-                deviceId: deviceId,
-                host: host,
-                endpoint: endpoint,
-                credentials: credentials)
-            if restored {
-                pendingAdbRestoreStore.clear(deviceId: deviceId, host: host)
+        do {
+            if let credentials = try credentialsStore.load(deviceId: deviceId) {
+                let endpoint = try AgentEndpoint(host: host, port: UInt16(port))
+                let coordinator = makeUpgradeCoordinator()
+                let restored = await coordinator.restorePendingAdbDisabled(
+                    workflowGeneration: workflowGeneration,
+                    deviceId: deviceId,
+                    host: host,
+                    endpoint: endpoint,
+                    credentials: credentials)
+                if restored {
+                    pendingAdbRestoreStore.clear(deviceId: deviceId, host: host)
+                }
+                return restored
             }
-            return restored
+            emitLog(.warn, "回滚恢复 ADB：本机缺少可用配对凭据 host=\(host)，回退 ADB shell")
+        } catch {
+            emitLog(.warn, "回滚恢复 ADB：读取凭据或端点失败 host=\(host)：\(error.localizedDescription)，回退 ADB shell")
         }
         let handler = restoreAdbDisabledHandler
         let restored = await Task.detached(priority: .userInitiated) {
@@ -1064,44 +1223,297 @@ final class ConnectionCoordinator: ObservableObject {
         return restored
     }
 
-    // MARK: - 异常断开后的自动重连
+    // MARK: - 异常断开后的自动重连（持续封顶退避 + 代次隔离）
 
     private func scheduleAutomaticReconnect() {
-        guard reconnectAttempt < reconnectBackoff.count else {
-            onLog?(.warn, "自动重连次数已达上限（\(reconnectBackoff.count) 次），等待手动重连")
+        guard let saved = savedMonitor else { return }
+        if let blocked = nonRetryableFailureDetail {
+            emitLog(.info, "自动重连已停止 host=\(saved.host) \(blocked.logSummary)")
             return
         }
-        let delay = reconnectBackoff[reconnectAttempt]
+        let backoff = reconnectBackoff.isEmpty ? [.seconds(120)] : reconnectBackoff
+        let index = min(reconnectAttempt, backoff.count - 1)
+        let delay = max(.zero, reconnectJitter(backoff[index]))
+        let delayMs = Self.durationMilliseconds(delay)
+        let attemptNumber = reconnectAttempt + 1
+        let atCap = index == backoff.count - 1
+        if reconnectAttempt == 0 {
+            emitLog(.warn,
+                    "显示器异常断开，正在第 \(attemptNumber) 次自动重连 host=\(saved.host) delayMs=\(delayMs)")
+        }
+        if atCap && !hasLoggedCappedBackoff {
+            hasLoggedCappedBackoff = true
+            emitLog(.warn,
+                    "自动重连进入封顶慢重试 host=\(saved.host) attempts=\(attemptNumber) delayMs=\(delayMs)")
+        }
         reconnectAttempt += 1
-        scheduleReconnect(delay: delay,
-                          logMessage: "显示器异常断开，正在第 \(reconnectAttempt) 次自动重连")
+        scheduleReconnect(delay: delay)
     }
 
-    /// 网路恢复与异常断开共用同一条重连管道：新调度总是替换旧任务。
-    private func scheduleReconnect(delay: Duration, logMessage: String) {
+    /// 网络恢复与异常断开共用同一条重连管道；代次隔离旧任务，避免旧任务清理新状态。
+    private func scheduleReconnect(delay: Duration) {
         reconnectTask?.cancel()
+        reconnectEpoch &+= 1
+        let epoch = reconnectEpoch
+        let sleeper = reconnectSleeper
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self else { return }
+            do { try await sleeper(delay) } catch { return }
+            guard !Task.isCancelled, let self, self.reconnectEpoch == epoch else { return }
             guard self.savedMonitor != nil,
                   !self.isConnected,
-                  !self.isSetupInProgress else { return }
-            self.isAttemptingAutomaticReconnect = true
-            self.onLog?(.info, logMessage)
-            let outcome = await self.restoreSavedMonitor()
-            self.isAttemptingAutomaticReconnect = false
-            guard !Task.isCancelled else { return }
-            if outcome == .failed {
-                self.scheduleAutomaticReconnect()
+                  !self.isSetupInProgress,
+                  self.nonRetryableFailureDetail == nil else {
+                if self.reconnectEpoch == epoch { self.reconnectTask = nil }
+                return
             }
+            self.reconnectInFlightEpoch = epoch
+            let outcome = await self.restoreSavedMonitor(isAutomatic: true)
+            self.finishAutomaticReconnect(epoch: epoch, outcome: outcome)
         }
+    }
+
+    private func finishAutomaticReconnect(epoch: UInt64, outcome: SavedRestoreOutcome) {
+        if reconnectInFlightEpoch == epoch { reconnectInFlightEpoch = nil }
+        if reconnectEpoch != epoch {
+            schedulePendingNetworkRestoreIfNeeded()
+            return
+        }
+        reconnectTask = nil
+        switch outcome {
+        case .connected:
+            pendingNetworkRestore = false
+            return
+        case .aborted:
+            break
+        case .failed:
+            if nonRetryableFailureDetail != nil {
+                pendingNetworkRestore = false
+                return
+            }
+            scheduleAutomaticReconnect()
+        }
+        schedulePendingNetworkRestoreIfNeeded()
+    }
+
+    private func schedulePendingNetworkRestoreIfNeeded() {
+        guard pendingNetworkRestore else { return }
+        if isConnected {
+            pendingNetworkRestore = false
+            return
+        }
+        guard savedMonitor != nil,
+              !isSetupInProgress,
+              reconnectInFlightEpoch == nil,
+              reconnectTask == nil,
+              nonRetryableFailureDetail == nil else { return }
+        pendingNetworkRestore = false
+        reconnectAttempt = 0
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        emitLog(.info, "网络已恢复，自动重连已保存的显示器")
+        scheduleReconnect(delay: networkReconnectDebounce)
     }
 
     private func cancelAutomaticReconnect() {
+        reconnectEpoch &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectInFlightEpoch = nil
         reconnectAttempt = 0
-        isAttemptingAutomaticReconnect = false
+        pendingNetworkRestore = false
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        nonRetryableFailureDetail = nil
+        pathValidationTask?.cancel()
+        pathValidationTask = nil
+    }
+
+    /// 会话已连接：重置退避，但不取消正在执行（例如升级阶段）的在途恢复任务。
+    private func resetReconnectStateOnConnected() {
+        reconnectAttempt = 0
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        pendingNetworkRestore = false
+        nonRetryableFailureDetail = nil
+        pathValidationTask?.cancel()
+        pathValidationTask = nil
+        if reconnectInFlightEpoch == nil {
+            reconnectEpoch &+= 1
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+    }
+
+    // MARK: - 系统唤醒与网络路径活性校验
+
+    func handleSystemSleep() {
+        lastSleepAt = now()
+    }
+
+    func handleSystemWake() async {
+        lastWakeAt = now()
+        guard savedMonitor != nil,
+              !isAgentUpgradeInProgress else { return }
+        if reconnectInFlightEpoch != nil {
+            // 自动重连在途时先标记待补排，待本次尝试结束后由 finish 流程立即重排。
+            pendingNetworkRestore = true
+            reconnectEpoch &+= 1
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            return
+        }
+        guard !isSetupInProgress else { return }
+        if isConnected {
+            let host = savedMonitor?.host
+            let gen = workflowGeneration
+            let startedAt = now()
+            let alive = await validateConnectionLiveness()
+            guard workflowGeneration == gen, isConnected, !isSetupInProgress else { return }
+            if alive {
+                emitLog(.info, "系统唤醒后 ping 活性验证通过 host=\(host ?? "unknown")")
+                return
+            }
+            let elapsedMs = max(0, Int(now().timeIntervalSince(startedAt) * 1000))
+            let detail = DiagnosticErrorDetail(
+                category: .requestTimeout,
+                stage: .idle,
+                command: "ping",
+                elapsedMs: elapsedMs,
+                retryable: true)
+            emitLog(.warn,
+                    "系统唤醒后 ping 活性验证失败 host=\(host ?? "unknown")\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
+            await handleLivenessFailure(detail: detail, reason: "系统唤醒后显示器无响应")
+            return
+        }
+
+        if let blocked = nonRetryableFailureDetail {
+            emitLog(.info, "系统唤醒：存在不可重试错误，保持停止自动重连 \(blocked.logSummary)")
+            return
+        }
+        reconnectAttempt = 0
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        pendingNetworkRestore = false
+        reconnectEpoch &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        emitLog(.info, "系统唤醒，重新连接已保存的显示器")
+        scheduleReconnect(delay: .zero)
+    }
+
+    private func handleLivenessFailure(detail: DiagnosticErrorDetail, reason: String) async {
+        lastFailureDetail = detail
+        let gen = workflowGeneration
+        await session.disconnect()
+        guard workflowGeneration == gen else { return }
+        lastDisconnectedAt = now()
+        setupError = reason
+        reconnectAttempt = 0
+        hasLoggedCappedBackoff = false
+        hasLoggedAutomaticFailureDetail = false
+        pendingNetworkRestore = false
+        reconnectEpoch &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        emitLog(.warn, "拆掉僵死会话并触发自动重连 host=\(savedMonitor?.host ?? "unknown") \(detail.logSummary)")
+        scheduleAutomaticReconnect()
+    }
+
+    private func schedulePathValidation() {
+        pathValidationTask?.cancel()
+        let delay = networkReconnectDebounce
+        let sleeper = reconnectSleeper
+        pathValidationTask = Task { [weak self] in
+            do { try await sleeper(delay) } catch { return }
+            guard !Task.isCancelled, let self, self.isConnected, !self.isSetupInProgress else { return }
+            let host = self.savedMonitor?.host
+            let gen = self.workflowGeneration
+            let startedAt = self.now()
+            let alive = await self.validateConnectionLiveness()
+            guard !Task.isCancelled,
+                  self.workflowGeneration == gen,
+                  self.isConnected,
+                  !self.isSetupInProgress else { return }
+            self.pathValidationTask = nil
+            guard !alive else { return }
+            let elapsedMs = max(0, Int(self.now().timeIntervalSince(startedAt) * 1000))
+            let detail = DiagnosticErrorDetail(
+                category: .requestTimeout,
+                stage: .idle,
+                command: "ping",
+                elapsedMs: elapsedMs,
+                retryable: true)
+            self.emitLog(.warn,
+                         "网络路径变化后 ping 活性验证失败 host=\(host ?? "unknown")\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
+            await self.handleLivenessFailure(detail: detail, reason: "网络路径变化后显示器无响应")
+        }
+    }
+
+    private func validateConnectionLiveness() async -> Bool {
+        let session = self.session
+        let timeoutSeconds = Self.durationSeconds(livenessTimeout)
+        let timeout = livenessTimeout
+        return await withCheckedContinuation { continuation in
+            let gate = LivenessGate(continuation)
+            let pingTask = Task {
+                do {
+                    _ = try await session.ping(timeout: timeoutSeconds)
+                    gate.resolve(true)
+                } catch {
+                    gate.resolve(false)
+                }
+            }
+            let timeoutTask = Task {
+                do {
+                    try await Task.sleep(for: timeout)
+                    gate.resolve(false)
+                } catch {
+                    gate.resolve(false)
+                }
+            }
+            gate.attach(pingTask: pingTask, timeoutTask: timeoutTask)
+        }
+    }
+
+    /// `detail.logSummary` 已包含耗时字段时不再重复输出外层兜底耗时。
+    private static func elapsedField(_ elapsedMs: Int, detail: DiagnosticErrorDetail) -> String {
+        detail.elapsedMs == nil ? " elapsedMs=\(elapsedMs)" : ""
+    }
+
+    private func emitLog(_ level: LogLevel, _ message: String) {
+        if let onLog {
+            onLog(level, message)
+        } else {
+            pendingLogs.append((level, message))
+        }
+    }
+
+    private func flushPendingLogs() {
+        guard let onLog, !pendingLogs.isEmpty else { return }
+        let logs = pendingLogs
+        pendingLogs.removeAll()
+        for (level, message) in logs {
+            onLog(level, message)
+        }
+    }
+
+    private func logInitialAttachmentIfNeeded() {
+        guard !didLogInitialAttachment else { return }
+        didLogInitialAttachment = true
+        if isMonitorAttachedToMac {
+            emitLog(.info, "显示器已挂载到本机")
+        }
+    }
+
+    private nonisolated static func durationMilliseconds(_ duration: Duration) -> Int {
+        let components = duration.components
+        return Int(components.seconds * 1_000)
+            + Int(components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    private nonisolated static func durationSeconds(_ duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000
     }
 
     // MARK: - EDID 档案与挂载检测
@@ -1114,7 +1526,8 @@ final class ConnectionCoordinator: ObservableObject {
         if case .available = result { attached = true } else { attached = false }
         guard attached != isMonitorAttachedToMac else { return }
         isMonitorAttachedToMac = attached
-        onLog?(.info, attached ? "显示器已挂载到本机" : "显示器已从本机移除")
+        didLogInitialAttachment = true
+        emitLog(.info, attached ? "显示器已挂载到本机" : "显示器已从本机移除")
         onAttachmentChanged?(attached)
     }
 
@@ -1136,11 +1549,16 @@ final class ConnectionCoordinator: ObservableObject {
     private func handleSessionStateChanged(_ state: MonitorSessionState) {
         let wasConnected = sessionState.isConnected
         if wasConnected && !state.isConnected {
-            onLog?(.info, "显示器连接已断开")
+            lastDisconnectedAt = now()
+            let elapsedMs = lastConnectedAt.map {
+                max(0, Int(now().timeIntervalSince($0) * 1000))
+            } ?? 0
+            emitLog(.info, "显示器连接已断开 host=\(savedMonitor?.host ?? "unknown") elapsedMs=\(elapsedMs)")
         }
         sessionState = state
         if case .connected = state {
-            cancelAutomaticReconnect()
+            if !wasConnected { lastConnectedAt = now() }
+            resetReconnectStateOnConnected()
             refreshAttachmentState()
             refreshActiveMonitorProfileIfPossible()
             rebuildActiveMonitorProfileCache()
@@ -1151,8 +1569,31 @@ final class ConnectionCoordinator: ObservableObject {
                savedMonitor != nil,
                !isSetupInProgress,
                wasConnected {
-                // 已建立的会话异常断开时继续按上限重试；自动重连自身的失败由 restore 结果继续。
-                scheduleAutomaticReconnect()
+                let host = savedMonitor?.host
+                let elapsedMs = lastConnectedAt.map {
+                    max(0, Int(now().timeIntervalSince($0) * 1000))
+                } ?? 0
+                let attempt = reconnectAttempt + 1
+                let gen = workflowGeneration
+                Task { [weak self] in
+                    guard let self else { return }
+                    let detail = await self.session.lastFailureDetail()
+                    guard self.workflowGeneration == gen,
+                          !self.isConnected,
+                          !self.isSetupInProgress else { return }
+                    if let detail {
+                        self.lastFailureDetail = detail
+                        self.emitLog(.error,
+                                     "会话意外断开 host=\(host ?? "unknown") attempt=\(attempt)\(Self.elapsedField(elapsedMs, detail: detail)) \(detail.logSummary)")
+                    }
+                    if let detail, !detail.retryable {
+                        self.nonRetryableFailureDetail = detail
+                        self.emitLog(.warn,
+                                     "不可重试的连接错误，已停止自动重连 host=\(host ?? "unknown") \(detail.logSummary)")
+                        return
+                    }
+                    self.scheduleAutomaticReconnect()
+                }
             }
             rebuildActiveMonitorProfileCache()
         }
@@ -1224,7 +1665,15 @@ final class ConnectionCoordinator: ObservableObject {
         let host = saved.host
         let port = saved.port
         saleNameRefreshTask = Task { [weak self] in
-            let values = (try? await session.getSettings(["dk_sale_name"], namespace: "system")) ?? [:]
+            let values: [String: String]
+            do {
+                values = try await session.getSettings(["dk_sale_name"], namespace: "system")
+            } catch {
+                if let self {
+                    self.emitLog(.warn, "读取无线销售名称失败 host=\(host)：\(error.localizedDescription)")
+                }
+                return
+            }
             let raw = values["dk_sale_name"] ?? ""
             guard let self, !Task.isCancelled else { return }
             self.saleNameRefreshTask = nil
@@ -1258,5 +1707,50 @@ final class ConnectionCoordinator: ObservableObject {
         if candidate.host == saved.host { score += 2 }
         if let model = saved.model, !model.isEmpty, candidate.model == model { score += 1 }
         return score
+    }
+}
+
+/// 保证短超时 liveness 验证只恢复一次，并及时取消另一侧任务。
+private final class LivenessGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var result: Bool?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func attach(pingTask: Task<Void, Never>, timeoutTask: Task<Void, Never>) {
+        lock.lock()
+        if result != nil {
+            lock.unlock()
+            pingTask.cancel()
+            timeoutTask.cancel()
+            return
+        }
+        self.pingTask = pingTask
+        self.timeoutTask = timeoutTask
+        lock.unlock()
+    }
+
+    func resolve(_ alive: Bool) {
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return
+        }
+        result = alive
+        let cont = continuation
+        continuation = nil
+        let p = pingTask
+        let t = timeoutTask
+        pingTask = nil
+        timeoutTask = nil
+        lock.unlock()
+        p?.cancel()
+        t?.cancel()
+        cont?.resume(returning: alive)
     }
 }

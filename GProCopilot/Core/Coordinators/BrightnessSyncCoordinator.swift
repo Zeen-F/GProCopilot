@@ -23,6 +23,8 @@ final class BrightnessSyncCoordinator: ObservableObject {
     var onLog: ((LogLevel, String) -> Void)?
     var hasVisibleUI: @MainActor () -> Bool = { NSApp.isActive && NSApp.windows.contains { $0.isVisible } }
     var onEnabledChanged: ((Bool) -> Void)?
+    /// 内建屏亮度可用性或同步 controller 创建/清空发生变化时触发媒体键捕获计划重算。
+    var onCaptureStateChanged: (() -> Void)?
 
     private let pipeline: ControlPipeline
     private let session: MonitorSessionProtocol
@@ -32,8 +34,18 @@ final class BrightnessSyncCoordinator: ObservableObject {
     private var builtinTimer: Timer?
     private var hasRealtimeBrightnessObserver = false
     private var started = false
+    private var startProviders: StartProviders?
+    private var screenParametersObserver: NSObjectProtocol?
     /// 用户拖动内建屏滑条期间抑制系统亮度通知刷新，松手后再同步最终值。
     private var isUserDraggingBuiltin = false
+
+    private struct StartProviders {
+        let displayName: @MainActor () -> String
+        let canControl: @MainActor () -> Bool
+        let isPresetBusy: @MainActor () -> Bool
+        let isHDR: @MainActor () -> Bool
+        let supportsBacklightRamp: @MainActor () -> Bool
+    }
 
     init(pipeline: ControlPipeline,
          session: MonitorSessionProtocol,
@@ -48,11 +60,17 @@ final class BrightnessSyncCoordinator: ObservableObject {
     }
 
     deinit {
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+        }
         builtinTimer?.invalidate()
         builtinReader.stopBrightnessObserver()
     }
 
-    var isBuiltinAvailable: Bool { builtinReader.isAvailable }
+    var isBuiltinAvailable: Bool {
+        builtinReader.refreshDisplayIfNeeded()
+        return builtinReader.isAvailable
+    }
     var isActive: Bool { enabled && controller != nil }
 
     var statusText: String {
@@ -72,16 +90,9 @@ final class BrightnessSyncCoordinator: ObservableObject {
     func setBuiltinBrightness(_ value: Double, animated: Bool = false, publish: Bool = true) {
         let clamped = min(max(value, 0), 1)
         if animated {
-            if publish { builtinBrightness = clamped }
-            builtinReader.ramp(
-                to: clamped,
-                durationMs: EaseOutQuadRamp.defaultDurationMs,
-                onComplete: { [weak self] final in
-                    guard let self else { return }
-                    if publish { self.builtinBrightness = final }
-                    if self.isActive { self.controller?.tick() }
-                }
-            )
+            rampBuiltinBrightness(clamped,
+                                  durationMs: EaseOutQuadRamp.defaultDurationMs,
+                                  publish: publish)
         } else if builtinReader.setImmediate(clamped) {
             if publish {
                 builtinBrightness = clamped
@@ -96,6 +107,32 @@ final class BrightnessSyncCoordinator: ObservableObject {
 
     func endBuiltinBrightnessDrag() {
         isUserDraggingBuiltin = false
+    }
+
+    func currentBuiltinBrightness() -> Double? {
+        guard isBuiltinAvailable else { return nil }
+        if builtinReader.isRamping, let builtinBrightness {
+            return builtinBrightness
+        }
+        return builtinReader.current()
+    }
+
+    /// 媒体键统一写入内建屏：短时长平滑渐变并驱动跟随同步，不走外接背光在线校准。
+    @discardableResult
+    func applyMediaKeyBuiltinBrightness(_ normalizedValue: Double) -> Bool {
+        guard isBuiltinAvailable, builtinReader.isWritable else { return false }
+        let clamped = min(max(normalizedValue, 0.01), 1)
+        rampBuiltinBrightness(clamped, durationMs: 140, publish: true)
+        return true
+    }
+
+    private func rampBuiltinBrightness(_ value: Double, durationMs: Int, publish: Bool) {
+        if publish { builtinBrightness = value }
+        builtinReader.ramp(to: value, durationMs: durationMs, onComplete: { [weak self] final in
+            guard let self else { return }
+            if publish { self.builtinBrightness = final }
+            if self.isActive { self.controller?.tick() }
+        })
     }
 
     private func configureBrightnessObservation() {
@@ -137,17 +174,54 @@ final class BrightnessSyncCoordinator: ObservableObject {
         isHDRProvider: @escaping @MainActor () -> Bool,
         supportsBacklightRampProvider: @escaping @MainActor () -> Bool
     ) {
+        startProviders = StartProviders(displayName: displayNameProvider,
+                                        canControl: canControlProvider,
+                                        isPresetBusy: isPresetBusyProvider,
+                                        isHDR: isHDRProvider,
+                                        supportsBacklightRamp: supportsBacklightRampProvider)
+        if screenParametersObserver == nil {
+            screenParametersObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenParametersChanged()
+                }
+            }
+        }
         started = true
         configureBrightnessObservation()
-
-        guard builtinReader.isAvailable else {
+        if builtinReader.isAvailable {
+            setupControllerIfNeeded()
+        } else {
             controller = nil
             controllerObserver?.cancel()
             controllerObserver = nil
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        guard started else { return }
+        let wasAvailable = builtinReader.isAvailable
+        let wasActive = isActive
+        let isAvailable = builtinReader.refreshDisplayIfNeeded()
+        guard isAvailable, !wasAvailable, controller == nil else {
+            if isAvailable != wasAvailable || isActive != wasActive {
+                onCaptureStateChanged?()
+            }
             return
         }
+        configureBrightnessObservation()
+        setupControllerIfNeeded()
+        onCaptureStateChanged?()
+    }
 
-        let profile = DisplayLuminanceReader.profile(matching: displayNameProvider()) ?? .fallback
+    private func setupControllerIfNeeded() {
+        guard controller == nil,
+              builtinReader.isAvailable,
+              let providers = startProviders else { return }
+        let profile = DisplayLuminanceReader.profile(matching: providers.displayName()) ?? .fallback
         let store = loadCurveStore()
         let readers = BuiltinBrightnessReaders(builtin: builtinReader)
 
@@ -160,10 +234,10 @@ final class BrightnessSyncCoordinator: ObservableObject {
             }
             return readers.isAwake()
         }
-        deps.isConnected = { canControlProvider() }
-        deps.isPresetBusy = { isPresetBusyProvider() }
-        deps.isHDR = { isHDRProvider() }
-        deps.isLowLatency = { supportsBacklightRampProvider() }
+        deps.isConnected = { providers.canControl() }
+        deps.isPresetBusy = { providers.isPresetBusy() }
+        deps.isHDR = { providers.isHDR() }
+        deps.isLowLatency = { providers.supportsBacklightRamp() }
         deps.writeBacklight = { [weak self] target, from, done in
             guard let self else { done(false); return }
             let rampMs = from != nil ? 240 : nil

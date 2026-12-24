@@ -172,7 +172,10 @@ final class AppUpdateService: ObservableObject {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled {
                     self.state = .available(info)
                 } else {
-                    self.logger.log(.warn, module: "Update", "安装更新失败：\(error.localizedDescription)")
+                    let detail = (error as? AppUpdateInstallError)?.diagnosticDetail
+                        .map { " \($0)" } ?? ""
+                    self.logger.log(.warn, module: "Update",
+                                    "安装更新失败：\(error.localizedDescription)\(detail)")
                     self.state = .failed((error as? AppUpdateInstallError)?.errorDescription
                                         ?? "更新下载或安装失败，请前往 GitHub 下载")
                 }

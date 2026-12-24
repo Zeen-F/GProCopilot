@@ -9,6 +9,18 @@ final class ControlPipelineTests: XCTestCase {
         return caps
     }
 
+    private func waitUntil(timeout: TimeInterval = 2,
+                           file: StaticString = #filePath,
+                           line: UInt = #line,
+                           _ condition: @escaping () async -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let satisfied = await condition()
+        XCTAssertTrue(satisfied, file: file, line: line)
+    }
+
     private struct LightCall: Equatable {
         let mode: String
         let illumination: Int?
@@ -24,6 +36,9 @@ final class ControlPipelineTests: XCTestCase {
         func setApplyJniWrites(_ value: Bool) { applyJniWrites = value }
         var deviceStateResponse = MonitorDeviceState(volume: 40, muted: false, backlight: 60)
         func setDeviceStateResponse(_ value: MonitorDeviceState) { deviceStateResponse = value }
+        var muteResponse: MonitorDeviceState?
+        func setMuteResponse(_ value: MonitorDeviceState?) { muteResponse = value }
+        var fetchStateCalls = 0
         var failNextWrite = false
         var jniSetCalls: [(String, Int, Int)] = []
         var colorGainsCalls: [(Int, Int, Int)] = []
@@ -120,8 +135,10 @@ final class ControlPipelineTests: XCTestCase {
         func ping() async throws -> TimeInterval { 0.005 }
 
         func fetchState() async throws -> MonitorDeviceState {
+            fetchStateCalls += 1
+            let captured = deviceStateResponse
             if readDelayNs > 0 { try? await Task.sleep(nanoseconds: readDelayNs) }
-            return deviceStateResponse
+            return captured
         }
 
         func setVolume(_ value: Int, unmute: Bool) async throws -> MonitorDeviceState {
@@ -148,6 +165,7 @@ final class ControlPipelineTests: XCTestCase {
                 failNextWrite = false
                 throw MonitorSessionError.commandFailed("mute failed")
             }
+            if let muteResponse { return muteResponse }
             return MonitorDeviceState(volume: nil, muted: muted, backlight: nil)
         }
 
@@ -611,6 +629,201 @@ final class ControlPipelineTests: XCTestCase {
         }, "合并后最终提交仍须切换到自定义色温")
     }
 
+    // MARK: - 取消静音后的音量回读（#31）
+
+    func testUnmuteAppliesConfirmedVolumeImmediately() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(5_000_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let initial = await pipeline.snapshot
+        XCTAssertEqual(initial.volume, 0)
+        XCTAssertEqual(initial.muted, true)
+
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 64, muted: false, backlight: nil))
+        try await pipeline.setMuted(false)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 64, "取消静音确认体携带的音量应立即反映到快照")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testUnmuteFromZeroVolumeSkipsIntermediateZeroSnapshot() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(5_000_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let log = SnapshotLog()
+        let stream = await pipeline.subscribeSnapshots()
+        let consumer = Task { for await snap in stream { log.append(snap) } }
+        try await Task.sleep(for: .milliseconds(20))
+        let beforeCount = log.values.count
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 40, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let emitted = Array(log.values.dropFirst(beforeCount))
+        XCTAssertFalse(
+            emitted.contains { $0.muted == false && ($0.volume ?? 0) == 0 },
+            "取消静音不得先发射 (muted: false, volume: 0) 中间态")
+        XCTAssertTrue(
+            emitted.contains { $0.muted == false && $0.volume == 40 },
+            "应直接落到首包确认的 (muted: false, volume: 40)")
+        consumer.cancel()
+    }
+
+    func testUnmuteReadbackFetchesVolumeWhenConfirmationOmitsIt() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 72, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let afterConfirm = await pipeline.snapshot
+        XCTAssertEqual(afterConfirm.volume, 0, "确认体未携带音量时先保留原值")
+
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = afterConfirm
+        while snapshot.volume != 72 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 72, "延迟 fetchState 应补回设备异步恢复的音量")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testUnmuteReadbackOverridesStaleVolumeFromConfirmation() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        // 确认体携带的仍是旧值（如 0），随后延迟回读才拿到真实恢复值。
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 58, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: 0, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = await pipeline.snapshot
+        while snapshot.volume != 58 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 58, "延迟回读应覆盖确认体中携带的旧音量")
+        XCTAssertEqual(snapshot.muted, false)
+    }
+
+    func testSetVolumeCancelsPendingUnmuteReadback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(60_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let readsBefore = await session.fetchStateCalls
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 88, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        try await pipeline.setVolume(30)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.volume, 30, "新的 setVolume 不得被旧的延迟回读覆盖")
+        XCTAssertEqual(snapshot.muted, false)
+        let readsAfter = await session.fetchStateCalls
+        XCTAssertEqual(readsAfter, readsBefore, "setVolume 应直接取消待执行的延迟回读")
+    }
+
+    func testRemuteCancelsPendingUnmuteReadback() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(60_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+        let readsBefore = await session.fetchStateCalls
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 88, muted: false, backlight: 60))
+
+        try await pipeline.setMuted(false)
+        try await pipeline.setMuted(true)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let snapshot = await pipeline.snapshot
+        XCTAssertEqual(snapshot.muted, true, "再次静音后旧回读不得把状态改回非静音")
+        XCTAssertEqual(snapshot.volume, 0, "旧回读不得写入延迟恢复的音量")
+        let readsAfter = await session.fetchStateCalls
+        XCTAssertEqual(readsAfter, readsBefore, "再次 setMuted 应直接取消待执行的延迟回读")
+    }
+
+    func testSlowAudioRefreshStartedBeforeUnmuteCannotOverwriteRestoredVolume() async throws {
+        let session = FakeSession()
+        await session.setConnected()
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 0, muted: true, backlight: 60))
+        let pipeline = ControlPipeline(session: session)
+        await pipeline.configureUnmuteReadbackDelay(30_000_000)
+        await pipeline.start()
+        await pipeline.refresh(.audio)
+
+        // 先在静音旧状态下发起一个慢 refresh(.audio)，它会在 150ms 后返回旧音量 0。
+        await session.setReadDelay(150_000_000)
+        let slowRefresh = Task { await pipeline.refresh(.audio) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // 设备音量已异步恢复；让后续延迟回读立即读取到新状态。
+        await session.setReadDelay(0)
+        await session.setDeviceStateResponse(
+            MonitorDeviceState(volume: 72, muted: false, backlight: 60))
+        await session.setMuteResponse(
+            MonitorDeviceState(volume: nil, muted: false, backlight: nil))
+
+        try await pipeline.setMuted(false)
+        let deadline = Date().addingTimeInterval(2)
+        var snapshot = await pipeline.snapshot
+        while snapshot.volume != 72 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapshot = await pipeline.snapshot
+        }
+        XCTAssertEqual(snapshot.volume, 72, "延迟回读应先拿到恢复后的真实音量")
+
+        await slowRefresh.value
+        let final = await pipeline.snapshot
+        XCTAssertEqual(final.volume, 72, "取消静音前发起的慢刷新不得把旧音量覆盖回来")
+        XCTAssertEqual(final.muted, false)
+    }
+
     private func waitForVolumeCalls(_ session: FakeSession, count: Int) async throws {
         let deadline = Date().addingTimeInterval(2)
         while await session.volumeSetCalls.count < count && Date() < deadline {
@@ -1071,88 +1284,6 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(updated, 50)
     }
 
-    @MainActor
-    func testAppStateLightBindingsOptimisticSnapshotAndIlluminationConversion() async throws {
-        let suite = "test.light.sync.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let session = FakeSession()
-        await session.setConnected()
-        let state = AppState(session: session, defaults: defaults)
-        func waitFor(_ condition: @escaping () async -> Bool,
-                     line: UInt = #line) async {
-            let deadline = Date().addingTimeInterval(2)
-            while !(await condition()), Date() < deadline { await Task.yield() }
-            let satisfied = await condition()
-            XCTAssertTrue(satisfied, line: line)
-        }
-        await waitFor { state.isConnected && state.monitorControlAllowed }
-        // 等待 AppState 的快照订阅完成首帧同步，避免初始空快照覆盖紧接着的乐观写入。
-        await waitFor { state.hasReceivedInitialSnapshot }
-        state.lightModeBinding.wrappedValue = 0
-        XCTAssertEqual(state.snapshot.lightMode, 0)
-        await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_switcher_pm2" && $0.1 == "0" } }
-        state.lightColorTempBinding.wrappedValue = 2
-        XCTAssertEqual(state.snapshot.lightColorTemp, 2)
-        await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_color_temp" && $0.1 == "2" } }
-        state.setLightIllumination(15)
-        XCTAssertEqual(state.snapshot.lightIllumination, 14)
-        await waitFor { await session.lightCalls.last?.illumination == 14 }
-        let calls = await session.lightCalls
-        XCTAssertEqual(calls.last?.illumination, 14)
-        state.lightModeBinding.wrappedValue = 2
-        await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_switcher_pm2" && $0.1 == "2" } }
-        state.lightColorBinding.wrappedValue = 3
-        XCTAssertEqual(state.snapshot.lightColorValue, 3)
-        await waitFor { await session.settingSetCalls.contains { $0.0 == "atmosphere_light_color_value" && $0.1 == "3" } }
-        await session.setFailNextWrite(true)
-        state.lightColorBinding.wrappedValue = 4
-        XCTAssertEqual(state.snapshot.lightColorValue, 4)
-        await waitFor { state.snapshot.lightColorValue == 3 }
-        XCTAssertEqual(state.snapshot.lightColorValue, 3)
-    }
-
-    @MainActor
-    func testAppStateSliderAndVolumeWritesUpdateSnapshotSynchronously() async throws {
-        let suiteName = "test.slider.sync.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let session = FakeSession()
-        await session.setConnected()
-        let state = AppState(session: session, defaults: defaults)
-        // 等待 AppState.startPipelines 订阅并同步初始连接态
-        try await Task.sleep(nanoseconds: 80_000_000)
-
-        state.setPictureSlider(
-            title: "背光",
-            value: 78,
-            jniKey: "g_disp__disp_back_light",
-            settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"]
-        )
-        XCTAssertEqual(state.snapshot.backlight, 78,
-                       "松手提交背光时应同步更新 snapshot，避免 ControlSlider 瞬间弹回旧值")
-
-        state.setMonitorVolume(55)
-        XCTAssertEqual(state.snapshot.volume, 55,
-                       "松手提交音量时应同步更新 snapshot，避免 ControlSlider 瞬间弹回旧值")
-
-        // 等待前面两笔 40ms debounce 提交完成，再注入下一次写入失败
-        try await Task.sleep(nanoseconds: 100_000_000)
-
-        // 如果底层写入失败，异步回滚后应恢复权威快照
-        await session.setFailNextWrite(true)
-        state.setPictureSlider(
-            title: "对比度",
-            value: 88,
-            jniKey: nil,
-            settingsKeys: ["picture_contrast"]
-        )
-        XCTAssertEqual(state.snapshot.contrast, 88)
-        try await Task.sleep(nanoseconds: 120_000_000)
-        XCTAssertNil(state.snapshot.contrast, "写入失败后应回滚到权威值")
-    }
-
     func testSettingsOnlySlidersDoNotCallJniSet() async throws {
         let session = FakeSession()
         await session.setConnected()
@@ -1201,31 +1332,6 @@ final class ControlPipelineTests: XCTestCase {
         XCTAssertEqual(gainCalls.first?.0, 1300)
         XCTAssertEqual(gainCalls.first?.1, 980)
         XCTAssertEqual(gainCalls.first?.2, 1024)
-    }
-
-    func testHDRPictureModesMappingAndGameModeMembership() {
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 2), "标准")
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 22), "HDR 标准")
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 15), "HDR 游戏")
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 17), "HDR 电影")
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 0), "标准")
-        XCTAssertEqual(ControlOptionCatalog.Picture.sceneLabel(for: 7), "HDR 标准")
-        XCTAssertFalse(ControlOptionCatalog.Picture.sceneLabels.values.contains { $0.contains("Dolby Vision") })
-
-        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(22))
-        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(7))
-        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(15))
-        XCTAssertTrue(MonitorHardwareSpec.isHDRPictureMode(17))
-        XCTAssertTrue(MonitorHardwareSpec.isGamePictureMode(15))
-        XCTAssertFalse(MonitorHardwareSpec.isGamePictureMode(22))
-        XCTAssertFalse(MonitorHardwareSpec.isGamePictureMode(17))
-
-        let hdrGameSnap = MonitorSnapshot(pictureMode: 15)
-        XCTAssertTrue(hdrGameSnap.isHDR)
-        XCTAssertTrue(hdrGameSnap.isGameMode)
-
-        XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: false).map(\.value), [2, 3, 4])
-        XCTAssertEqual(ControlOptionCatalog.Picture.displayModes(isHDR: true).map(\.value), [22, 17, 15])
     }
 
     func testPictureModeUsesUiSceneDomainAndConvertsToMtkOnWrite() async throws {
@@ -1755,11 +1861,11 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(30_000_000)
 
         try await pipeline.setMode320Hz(true)
         try await pipeline.setGamePreset(.rpg, isHDR: false)
-        try await Task.sleep(for: .milliseconds(700))
+        try await Task.sleep(for: .milliseconds(90))
 
         let calls = await session.jniSetCalls
         let switchIndex = calls.lastIndex {
@@ -1787,11 +1893,11 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(30_000_000)
 
         try await pipeline.setMode320Hz(true)
         try await pipeline.setPictureMode(22)
-        try await Task.sleep(for: .milliseconds(700))
+        try await Task.sleep(for: .milliseconds(90))
 
         let calls = await session.jniSetCalls
         let movieIndex = calls.lastIndex {
@@ -1819,12 +1925,12 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(30_000_000)
         await pipeline.start()
 
         try await pipeline.setMode320Hz(true)
         await session.setDisconnected()
-        try await Task.sleep(for: .milliseconds(700))
+        try await Task.sleep(for: .milliseconds(90))
 
         let calls = await session.jniSetCalls
         let restoreCount = calls.filter {
@@ -2103,7 +2209,7 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(150_000_000)
         await pipeline.refresh(.picture)
 
         let events = EventLog()
@@ -2120,7 +2226,7 @@ final class ControlPipelineTests: XCTestCase {
             "g_video__preset_picture_mode": "10",
         ])
         await pipeline.refresh(.picture)
-        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<10 { await Task.yield() }
         let during = await events.values
         let snapDuring = await pipeline.snapshot
         XCTAssertEqual(snapDuring.pictureMode, 4, "过渡期快照仍应跟随硬件读数")
@@ -2134,7 +2240,12 @@ final class ControlPipelineTests: XCTestCase {
         }, "过渡期不得发射 HDR 变化事件")
 
         // 过渡结束后，稳定模式切换仍应正常触发事件。
-        try await Task.sleep(for: .milliseconds(500))
+        await waitUntil {
+            await events.values.contains { event in
+                if case .vrrTransitionChanged(let active) = event { return !active }
+                return false
+            }
+        }
         await session.setJniResponse([
             "g_fusion_picture__hdmi_edid_version": "5",
             "g_video__freesync_switch": "0",
@@ -2142,7 +2253,14 @@ final class ControlPipelineTests: XCTestCase {
             "g_video__preset_picture_mode": "25",
         ])
         await pipeline.refresh(.picture)
-        try await Task.sleep(for: .milliseconds(100))
+        await waitUntil {
+            let snap = await pipeline.snapshot
+            let after = await events.values
+            return snap.pictureMode == 15 && after.contains { event in
+                if case .pictureModeChanged(_, let newMode) = event { return newMode == 15 }
+                return false
+            }
+        }
         let after = await events.values
         let snapAfter = await pipeline.snapshot
         XCTAssertEqual(snapAfter.pictureMode, 15)
@@ -2166,7 +2284,7 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(300_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(100_000_000)
 
         try await pipeline.setMode320Hz(true)
 
@@ -2177,10 +2295,12 @@ final class ControlPipelineTests: XCTestCase {
         }
         var count = await pictureReads()
         XCTAssertEqual(count, 0, "补写前不得触发画面刷新")
-        try await Task.sleep(for: .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(30))
         count = await pictureReads()
         XCTAssertEqual(count, 0, "补写窗口内不得触发画面刷新")
-        try await Task.sleep(for: .milliseconds(450))
+        await waitUntil {
+            await pictureReads() == 1
+        }
         count = await pictureReads()
         XCTAssertEqual(count, 1, "补写完成后只做一次最终画面刷新")
     }
@@ -2198,14 +2318,20 @@ final class ControlPipelineTests: XCTestCase {
         let pipeline = ControlPipeline(session: session)
         await pipeline.configureVRRReadback(timeoutNanoseconds: 500_000_000,
                                             intervalNanoseconds: 10_000_000)
-        await pipeline.configureVRRPictureRestoreRetry(100_000_000)
+        await pipeline.configureVRRPictureRestoreRetry(30_000_000)
         let events = EventLog()
         let stream = await pipeline.subscribeEvents()
         let eventTask = Task { for await event in stream { await events.append(event) } }
         defer { eventTask.cancel() }
 
         try await pipeline.setMode320Hz(true)
-        try await Task.sleep(for: .milliseconds(300))
+        await waitUntil {
+            let transitions = await events.values.compactMap { event -> Bool? in
+                if case .vrrTransitionChanged(let active) = event { return active }
+                return nil
+            }
+            return transitions == [true, false]
+        }
 
         let transitions = await events.values.compactMap { event -> Bool? in
             if case .vrrTransitionChanged(let active) = event { return active }

@@ -21,18 +21,6 @@ enum MediaKeyKind: Int32, Equatable, Hashable, CaseIterable {
         self == .volumeUp || self == .volumeDown || self == .mute
     }
 
-    /// 普通 `keyDown` 形式到达的硬件媒体键映射（亮度 144/145、音量 72/73/74）。
-    static func fromKeyDownCode(_ keyCode: Int64) -> MediaKeyKind? {
-        switch keyCode {
-        case 144: return .brightnessUp
-        case 145: return .brightnessDown
-        case 72:  return .volumeUp
-        case 73:  return .volumeDown
-        case 74:  return .mute
-        default:  return nil
-        }
-    }
-
     /// 解析 `NX_SYSDEFINED` subtype 8 的 `data1`：高 16 位为键类型，bit 8~15 为状态（0xA 按下）。
     static func parseSystemDefined(data1: Int) -> (kind: MediaKeyKind?, keyType: Int32, isDown: Bool) {
         let keyType = Int32(truncatingIfNeeded: (data1 & 0xFFFF_0000) >> 16)
@@ -86,17 +74,21 @@ struct MediaKeyPermissionGuide: Equatable {
     }
 }
 
-/// 按需创建 `CGEventTap`，拦截亮度、音量与静音媒体键。
-final class MediaKeyTap {
+/// Full Access 后端：按需创建 `CGEventTap`，拦截亮度、音量与静音媒体键。
+final class FullAccessEventTapBackend: MediaKeyCaptureBackend {
     private static let auxControlButtonSubtype: Int16 = 8
+    /// 仅监听 `NX_SYSDEFINED`（类型 14）；不订阅 `keyDown`，避免普通打字事件进入回调。
+    static let eventMask = CGEventMask(1) << mediaKeySystemDefinedEventType
 
-    private var enabledKeys: Set<MediaKeyKind> = []
+    private(set) var enabledKeys: Set<MediaKeyKind> = []
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
 
     var shouldHandle: ((MediaKeyKind) -> Bool)?
     var onTrigger: ((MediaKeyKind) -> Void)?
-    var onTapDisabled: (() -> Void)?
+    var onAvailabilityChanged: (() -> Void)?
+
+    private var isSuspended = false
 
     deinit {
         stop()
@@ -109,17 +101,48 @@ final class MediaKeyTap {
     func configure(enabledKeys: Set<MediaKeyKind>) -> Bool {
         self.enabledKeys = enabledKeys
         guard !enabledKeys.isEmpty else {
-            stop()
+            stopRunningTap()
             return true
         }
         return start()
     }
 
+    // MARK: - MediaKeyCaptureBackend
+
+    func apply(plan: MediaKeyCapturePlan) {
+        enabledKeys = plan.keys
+        if isSuspended {
+            stopRunningTap()
+            return
+        }
+        guard !enabledKeys.isEmpty else {
+            stopRunningTap()
+            return
+        }
+        _ = start()
+    }
+
+    func stop() {
+        enabledKeys = []
+        isSuspended = false
+        stopRunningTap()
+    }
+
+    func suspendForSystemLock() {
+        isSuspended = true
+        stopRunningTap()
+    }
+
+    func resumeAfterSystemUnlock() {
+        isSuspended = false
+        guard !enabledKeys.isEmpty else { return }
+        _ = start()
+    }
+
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return true }
-        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
-            | (CGEventMask(1) << mediaKeySystemDefinedEventType)
+        let mask = Self.eventMask
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -134,13 +157,11 @@ final class MediaKeyTap {
                     if let tap = receiver.eventTap {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
-                    receiver.onTapDisabled?()
+                    receiver.onAvailabilityChanged?()
                     return Unmanaged.passUnretained(event)
                 }
 
-                if type == .keyDown {
-                    if receiver.handleKeyDown(event) { return nil }
-                } else if type.rawValue == mediaKeySystemDefinedEventType {
+                if type.rawValue == mediaKeySystemDefinedEventType {
                     if receiver.handleSystemDefined(event) { return nil }
                 }
                 return Unmanaged.passUnretained(event)
@@ -159,7 +180,7 @@ final class MediaKeyTap {
         return true
     }
 
-    func stop() {
+    private func stopRunningTap() {
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
         }
@@ -174,18 +195,6 @@ final class MediaKeyTap {
     }
 
     // MARK: - 事件分发
-
-    private func handleKeyDown(_ event: CGEvent) -> Bool {
-        guard !enabledKeys.isEmpty else { return false }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        guard let kind = MediaKeyKind.fromKeyDownCode(keyCode),
-              enabledKeys.contains(kind),
-              shouldHandle?(kind) ?? true else {
-            return false
-        }
-        onTrigger?(kind)
-        return true
-    }
 
     private func handleSystemDefined(_ event: CGEvent) -> Bool {
         guard !enabledKeys.isEmpty,
@@ -227,7 +236,7 @@ final class MediaKeyTap {
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(1) << CGEventType.keyDown.rawValue,
+            eventsOfInterest: eventMask,
             callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
             userInfo: nil
         ) else {
@@ -249,3 +258,6 @@ final class MediaKeyTap {
         }
     }
 }
+
+/// 保留既有类型名，供现有调用与测试观察 Full Access 后端状态。
+typealias MediaKeyTap = FullAccessEventTapBackend

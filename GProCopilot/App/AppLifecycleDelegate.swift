@@ -302,11 +302,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
     }
 
     private static var isRunningTests: Bool {
-        let environment = ProcessInfo.processInfo.environment
-        return environment["XCTestConfigurationFilePath"] != nil
-            || environment["XCTestBundlePath"] != nil
-            || environment["XCTestSessionIdentifier"] != nil
-            || NSClassFromString("XCTestCase") != nil
+        AppRuntimeEnvironment.isRunningTests
     }
 
     func attachCloseDelegateIfNeeded(to window: NSWindow, onBeforeHide: @escaping (NSWindow) -> Void) {
@@ -333,6 +329,8 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSMenuItemVal
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        appState?.shutdownMediaKeyCapture()
+        appState?.logger.flush()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

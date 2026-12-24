@@ -23,7 +23,8 @@ final class AgentClientTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeClient(requestTimeout: TimeInterval = 1) throws -> AgentClient {
+    private func makeClient(requestTimeout: TimeInterval = 1,
+                            log: @escaping (LogLevel, String) -> Void = { _, _ in }) throws -> AgentClient {
         let credentials = try AgentCredentials(
             deviceId: Self.deviceId,
             token: AgentCredentials.encodeHex(Data(Self.tokenBytes)))
@@ -31,7 +32,8 @@ final class AgentClientTests: XCTestCase {
         return try AgentClient(endpoint: endpoint, credentials: credentials,
                                transport: transport,
                                handshakeTimeout: 1, requestTimeout: requestTimeout,
-                               writeTimeout: 1)
+                               writeTimeout: 1,
+                               log: log)
     }
 
     private func hello(deviceId: String = AgentClientTests.deviceId,
@@ -46,14 +48,14 @@ final class AgentClientTests: XCTestCase {
         return Data(mac).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func connectSuccessfully() throws {
+    private func connectSuccessfully(log: @escaping (LogLevel, String) -> Void = { _, _ in }) throws {
         transport.push(hello())
         transport.onWrite = { [weak self] line in
             guard let self, line.contains("\"t\":\"auth\"") else { return }
             XCTAssertTrue(line.contains(self.expectedProof()), "proof 必须与约定向量一致")
             self.transport.push(#"{"t":"auth","ok":true}"#)
         }
-        client = try makeClient()
+        client = try makeClient(log: log)
         try client.connect()
         transport.onWrite = nil
     }
@@ -204,6 +206,110 @@ final class AgentClientTests: XCTestCase {
         transport.writeError = .transportFailed("boom")
         XCTAssertThrowsError(try client.request("ping"))
         XCTAssertFalse(client.isAuthenticated)
+    }
+
+    func testLateResponseLogsCommandNameThroughInjectedLogger() throws {
+        let logs = ClientLogRecorder()
+        try connectSuccessfully { level, message in
+            logs.append("\(level.rawValue):\(message)")
+        }
+        client.setFailureHandler { error in
+            XCTFail("迟到响应不得触发会话失败：\(error)")
+        }
+
+        XCTAssertThrowsError(try client.request("slowCommand", timeout: 0.05)) { error in
+            XCTAssertEqual(error as? AgentClientError, .requestTimeout)
+        }
+        transport.push(#"{"t":"res","id":1,"ok":true,"b":{}}"#)
+
+        let deadline = Date().addingTimeInterval(1)
+        while !logs.values.contains(where: { $0.contains("slowCommand") }), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(logs.values.contains { $0.contains("迟到响应") && $0.contains("slowCommand") },
+                      "迟到响应日志应经注入闭包输出并包含命令名：\(logs.values)")
+    }
+
+    func testStructuredTransportFailureIsPreserved() throws {
+        try connectSuccessfully()
+        let detail = DiagnosticErrorDetail(
+            category: .refused, stage: .tcpConnect, posixCode: 61, retryable: true)
+        transport.writeError = .transportFailure(detail)
+        XCTAssertThrowsError(try client.request("ping")) { error in
+            XCTAssertEqual(error as? AgentClientError, .transportFailure(detail))
+        }
+        XCTAssertFalse(client.isAuthenticated)
+    }
+
+    func testLateResponseCommandMapEvictsOldestBeyondCapacity() throws {
+        let logs = ClientLogRecorder()
+        try connectSuccessfully { level, message in
+            logs.append("\(level.rawValue):\(message)")
+        }
+        client.setFailureHandler { error in
+            XCTFail("迟到响应不得触发会话失败：\(error)")
+        }
+
+        for index in 1...65 {
+            XCTAssertThrowsError(try client.request("slow\(index)", timeout: 0.005)) { error in
+                XCTAssertEqual(error as? AgentClientError, .requestTimeout)
+            }
+        }
+        XCTAssertEqual(timedOutCommandRecordCount(client), 64,
+                       "超时命令映射表必须固定保留最近 64 条")
+
+        // id=1 已被淘汰；id=2 仍在最近 64 条窗口内。
+        transport.push(#"{"t":"res","id":1,"ok":true,"b":{}}"#)
+        transport.push(#"{"t":"res","id":2,"ok":true,"b":{}}"#)
+
+        let deadline = Date().addingTimeInterval(1)
+        while !(logs.values.contains { $0.contains("id=1") }
+                && logs.values.contains { $0.contains("id=2") }), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let lines = logs.values
+        XCTAssertTrue(lines.contains { $0.contains("id=1") && $0.contains("cmd=unknown") },
+                      "超过上限后最旧条目应被淘汰：\(lines)")
+        XCTAssertTrue(lines.contains { $0.contains("id=2") && $0.contains("cmd=slow2") },
+                      "未超出上限的迟到响应仍应记录命令名：\(lines)")
+    }
+
+    func testTimedOutCommandMapIsClearedOnClose() throws {
+        try connectSuccessfully()
+        XCTAssertThrowsError(try client.request("slow", timeout: 0.01)) { error in
+            XCTAssertEqual(error as? AgentClientError, .requestTimeout)
+        }
+        XCTAssertEqual(timedOutCommandRecordCount(client), 1)
+
+        client.close()
+        XCTAssertEqual(timedOutCommandRecordCount(client), 0,
+                       "断开/关闭连接后必须清空超时命令映射")
+    }
+
+    private func timedOutCommandRecordCount(_ client: AgentClient) -> Int {
+        guard let value = Mirror(reflecting: client).children
+            .first(where: { $0.label == "timedOutCommands" })?.value,
+              let map = value as? [Int64: String] else {
+            return -1
+        }
+        return map.count
+    }
+}
+
+private final class ClientLogRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func append(_ entry: String) {
+        lock.lock()
+        entries.append(entry)
+        lock.unlock()
+    }
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
     }
 }
 

@@ -41,10 +41,38 @@ public enum BrightnessSyncPolicy {
 }
 
 public enum BrightnessKeyRouting {
-    /// While follow mode is on, brightness keys belong to macOS: they change the
-    /// built-in display and the external monitor follows. Outside follow mode the
-    /// focus-gated interception applies.
-    public static func shouldHandle(syncEnabled: Bool, focusAllowed: Bool) -> Bool {
-        !syncEnabled && focusAllowed
+    /// 跟随模式下亮度键可由应用接管并写内建屏，前提是内建屏可用；
+    /// 关闭跟随时按常规焦点/目标规则拦截。
+    public static func shouldHandle(syncEnabled: Bool,
+                                    focusAllowed: Bool,
+                                    builtinAvailable: Bool = false) -> Bool {
+        guard focusAllowed else { return false }
+        if syncEnabled { return builtinAvailable }
+        return true
+    }
+
+    /// 解析亮度键最终应作用的屏幕。
+    static func target(syncEnabled: Bool,
+                              focusAllowed: Bool,
+                              targetMode: BrightnessKeyTargetMode,
+                              currentScreen: BrightnessTargetScreen,
+                              builtinAvailable: Bool) -> BrightnessTargetScreen? {
+        guard focusAllowed else { return nil }
+        if syncEnabled {
+            return builtinAvailable ? .builtin : nil
+        }
+        switch targetMode {
+        case .externalOnly:
+            return .externalTarget
+        case .followMouse:
+            switch currentScreen {
+            case .externalTarget:
+                return .externalTarget
+            case .builtin:
+                return builtinAvailable ? .builtin : nil
+            case .otherExternal:
+                return nil
+            }
+        }
     }
 }

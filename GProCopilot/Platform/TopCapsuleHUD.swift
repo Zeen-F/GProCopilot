@@ -7,7 +7,7 @@ import SwiftUI
 final class TopCapsuleHUD {
     static let shared = TopCapsuleHUD()
 
-    static let levelSize = NSSize(width: 236, height: 48)
+    static let levelSize = NSSize(width: 236, height: 40)
     static let statusSize = NSSize(width: 220, height: 44)
 
     /// 顶部胶囊与菜单栏面板共用的纯几何定位计算。
@@ -18,6 +18,17 @@ final class TopCapsuleHUD {
 
         static func screenIndex(containing point: CGPoint, frames: [CGRect]) -> Int? {
             frames.firstIndex { $0.contains(point) }
+        }
+
+        /// 跨屏投影状态栏图标：保持距宿主屏右边缘的距离，并贴齐目标屏顶部。
+        static func projectedIconFrame(itemFrame: CGRect,
+                                       hostScreenFrame: CGRect,
+                                       targetScreenFrame: CGRect) -> CGRect? {
+            guard itemFrame.width > 0, itemFrame.height > 0 else { return nil }
+            let rightOffset = hostScreenFrame.maxX - itemFrame.maxX
+            let x = targetScreenFrame.maxX - rightOffset - itemFrame.width
+            let y = targetScreenFrame.maxY - itemFrame.height
+            return CGRect(x: x, y: y, width: itemFrame.width, height: itemFrame.height)
         }
 
         static func origin(panelSize: CGSize, visibleFrame: CGRect, iconFrame: CGRect?) -> CGPoint {
@@ -35,7 +46,7 @@ final class TopCapsuleHUD {
         }
     }
 
-    /// 由 `StatusBarController` 注入：返回本屏状态栏图标坐标，不可见或跨屏时返回 nil。
+    /// 由 `StatusBarController` 注入：返回状态栏图标在目标屏的坐标，不可见时返回 nil。
     var statusItemFrameProvider: ((NSScreen) -> NSRect?)?
 
     private let content = TopCapsuleHUDContent()
@@ -201,22 +212,16 @@ private struct TopCapsuleHUDView: View {
                 .foregroundStyle(.primary)
                 .frame(width: 20)
 
-            VStack(alignment: .leading, spacing: 7) {
-                Text(content.title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.primary.opacity(0.12))
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: proxy.size.width * min(max(content.fraction, 0), 1))
-                    }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.primary.opacity(0.12))
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: proxy.size.width * min(max(content.fraction, 0), 1))
                 }
-                .frame(height: 5)
-                .animation(.easeOut(duration: 0.12), value: content.fraction)
             }
+            .frame(height: 5)
+            .animation(.easeOut(duration: 0.12), value: content.fraction)
 
             Text(content.value)
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -226,6 +231,9 @@ private struct TopCapsuleHUDView: View {
         }
         .padding(.leading, 16)
         .padding(.trailing, 14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(content.title)
+        .accessibilityValue(content.value)
     }
 
     private var statusBody: some View {

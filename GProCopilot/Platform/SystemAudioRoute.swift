@@ -41,6 +41,36 @@ enum SystemAudioRoute {
         matches(outputName: defaultOutputName(), keywords: keywords)
     }
 
+    // MARK: - 默认输出设备变更监听
+
+    /// 监听系统默认音频输出设备变化（如切换到内建扬声器或显示器）。
+    /// 返回的 token 释放或置空时自动注销监听，调用方需持有它。
+    static func addDefaultOutputListener(
+        queue: DispatchQueue = .main,
+        handler: @escaping () -> Void
+    ) -> AnyObject? {
+        var address = defaultOutputAddress()
+        let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            queue,
+            block)
+        guard status == noErr else { return nil }
+        return AudioDefaultOutputListenerToken(
+            objectID: AudioObjectID(kAudioObjectSystemObject),
+            address: address,
+            queue: queue,
+            block: block)
+    }
+
+    private static func defaultOutputAddress() -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+    }
+
     // MARK: - 泛型 CoreAudio 属性读取
 
     private static func readProperty<T>(
@@ -65,5 +95,28 @@ enum SystemAudioRoute {
         let status = AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, buffer)
         guard status == noErr else { return nil }
         return buffer.load(as: T.self)
+    }
+}
+
+/// 持有 CoreAudio 监听 block 的注册信息，释放时注销属性监听。
+private final class AudioDefaultOutputListenerToken {
+    private let objectID: AudioObjectID
+    private var address: AudioObjectPropertyAddress
+    private let queue: DispatchQueue
+    private let block: AudioObjectPropertyListenerBlock
+
+    init(objectID: AudioObjectID,
+         address: AudioObjectPropertyAddress,
+         queue: DispatchQueue,
+         block: @escaping AudioObjectPropertyListenerBlock) {
+        self.objectID = objectID
+        self.address = address
+        self.queue = queue
+        self.block = block
+    }
+
+    deinit {
+        var address = address
+        _ = AudioObjectRemovePropertyListenerBlock(objectID, &address, queue, block)
     }
 }

@@ -20,9 +20,38 @@ final class BrightnessSyncPolicyTests: XCTestCase {
         XCTAssertEqual(BrightnessSyncPolicy.nextState(inputs()), .active)
     }
 
-    func testBrightnessKeysPassThroughWhenSyncEnabled() {
+    func testBrightnessKeyRoutingSupportsBuiltinUnifiedHUD() {
         XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: true))
+        XCTAssertTrue(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: true,
+                                                        builtinAvailable: true))
+        XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: true, focusAllowed: false,
+                                                         builtinAvailable: true))
         XCTAssertTrue(BrightnessKeyRouting.shouldHandle(syncEnabled: false, focusAllowed: true))
         XCTAssertFalse(BrightnessKeyRouting.shouldHandle(syncEnabled: false, focusAllowed: false))
+
+        XCTAssertEqual(BrightnessKeyRouting.target(
+            syncEnabled: true, focusAllowed: true, targetMode: .externalOnly,
+            currentScreen: .otherExternal, builtinAvailable: true), .builtin)
+        XCTAssertNil(BrightnessKeyRouting.target(
+            syncEnabled: true, focusAllowed: true, targetMode: .followMouse,
+            currentScreen: .builtin, builtinAvailable: false))
+        XCTAssertEqual(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: true, targetMode: .externalOnly,
+            currentScreen: .builtin, builtinAvailable: true), .externalTarget)
+        XCTAssertEqual(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: true, targetMode: .followMouse,
+            currentScreen: .externalTarget, builtinAvailable: false), .externalTarget)
+        XCTAssertEqual(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: true, targetMode: .followMouse,
+            currentScreen: .builtin, builtinAvailable: true), .builtin)
+        XCTAssertNil(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: true, targetMode: .followMouse,
+            currentScreen: .builtin, builtinAvailable: false))
+        XCTAssertNil(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: true, targetMode: .followMouse,
+            currentScreen: .otherExternal, builtinAvailable: true))
+        XCTAssertNil(BrightnessKeyRouting.target(
+            syncEnabled: false, focusAllowed: false, targetMode: .externalOnly,
+            currentScreen: .externalTarget, builtinAvailable: true))
     }
 }

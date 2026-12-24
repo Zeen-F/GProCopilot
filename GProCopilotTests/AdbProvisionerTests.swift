@@ -319,11 +319,67 @@ final class AdbProvisionerTests: XCTestCase {
         XCTAssertTrue(commands.contains {
             $0.contains("pm grant \(package) android.permission.WRITE_SECURE_SETTINGS")
         })
+        XCTAssertTrue(commands.contains {
+            $0.contains("cmd appops set \(package) RUN_IN_BACKGROUND allow")
+        })
+        XCTAssertTrue(commands.contains {
+            $0.contains("cmd appops set \(package) RUN_ANY_IN_BACKGROUND allow")
+        })
         XCTAssertTrue(commands.contains { $0.contains("am start-foreground-service") })
         XCTAssertFalse(commands.contains {
             $0.contains("uninstall") || $0.contains("pm clear") || $0.contains("rm -rf")
                 || $0.contains("IMPORT_PAIRING")
         }, "原地升级不得卸载、清数据或重新配对")
+    }
+
+    func testAppOpsFailureLogsWarnAndDoesNotBlockUpgrade() throws {
+        var logs: [(LogLevel, String)] = []
+        let package = AgentIdentity.package
+        let portHex = String(format: "%04X", Int(AgentIdentity.port))
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            sleeper: { _ in },
+            now: { Date(timeIntervalSince1970: 0) },
+            agentApkPathProvider: { "/tmp/fake-GProCopilotAgent.apk" },
+            onLog: { level, message in logs.append((level, message)) },
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.contains("install") { return .init(output: "Success\n", exitCode: 0) }
+                if joined.contains("pm path") {
+                    return .init(output: "package:/data/app/\(package)/base.apk\n", exitCode: 0)
+                }
+                if joined.contains("dumpsys package") {
+                    return .init(output: """
+                        Package [\(package)] (123):
+                          versionCode=12
+                          android.permission.WRITE_SECURE_SETTINGS: granted=true
+                          android.permission.POST_NOTIFICATIONS: granted=true
+                        """, exitCode: 0)
+                }
+                if joined.contains("deviceidle whitelist") {
+                    return .init(output: "\(package)\n", exitCode: 0)
+                }
+                if joined.contains("cmd appops set") {
+                    return .init(output: "Error: Unknown operation string\n", exitCode: 1)
+                }
+                if joined.contains("am start-foreground-service") {
+                    return .init(output: "Starting service: ComponentInfo{\(package)}\n", exitCode: 0)
+                }
+                if joined.contains("pidof ") { return .init(output: "4321\n", exitCode: 0) }
+                if joined.contains("/proc/net/tcp") {
+                    return .init(
+                        output: "   6: 00000000000000000000000000000000:\(portHex) "
+                            + "00000000000000000000000000000000:0000 0A 00000000:00000000\n",
+                        exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+
+        try provisioner.upgradeAgentInPlace(host: "192.0.2.20", package: package).get()
+        XCTAssertTrue(logs.contains { $0.0 == .warn && $0.1.contains("ADB 命令失败") },
+                      "AppOps 返回非零时应仅记录 warn 日志，不阻断升级流程")
     }
 
     func testSetAdbEnabledViaShellWritesGlobalSetting() {
@@ -518,18 +574,112 @@ final class AdbProvisionerTests: XCTestCase {
         """.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
-        let provisioner = AdbProvisioner(adbPath: script.path, serverPort: "5099")
+        let provisioner = AdbProvisioner(adbPath: script.path, serverPort: "5099",
+                                         deviceStateTimeout: 0.5)
         let start = Date()
         let first = provisioner.deviceState(host: "192.0.2.20")
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertNotEqual(first, "device")
-        XCTAssertGreaterThanOrEqual(elapsed, 2.5, "应在 deviceState 的 3 秒超时后返回")
-        XCTAssertLessThan(elapsed, 5.0, "管道提前关闭后不能在进程退出等待上悬挂")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.4, "应在 deviceState 的短超时窗口后返回")
+        XCTAssertLessThan(elapsed, 2.0, "管道提前关闭后不能在进程退出等待上悬挂")
 
         let secondStart = Date()
         let second = provisioner.deviceState(host: "192.0.2.20")
         XCTAssertEqual(second, "device", "超时回收后必须释放 channelLock，后续命令可继续执行")
         XCTAssertLessThan(Date().timeIntervalSince(secondStart), 2.0)
+    }
+
+    func testCommandFailureLogsRedactedStderrSummaryAndMetadata() {
+        let token = String(repeating: "ab", count: 32)
+        let stderr = "adb: failed token=\(token) path=/Users/alice/Library\nsecond line"
+        var logs: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            onLog: { _, message in logs.append(message) },
+            commandRunner: { _, _ in
+                AdbProvisioner.ProcessResult(output: "stdout", exitCode: 7, stderr: stderr,
+                              timedOut: false, elapsed: 0.123)
+            })
+        _ = provisioner.deviceState(host: "192.0.2.20")
+        let joined = logs.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("ADB 命令失败"), joined)
+        XCTAssertTrue(joined.contains("command=get-state"), joined)
+        XCTAssertTrue(joined.contains("exitCode=7"), joined)
+        XCTAssertTrue(joined.contains("elapsedMs=123"), joined)
+        XCTAssertTrue(joined.contains("stderr="), joined)
+        XCTAssertTrue(joined.contains("<redacted>"), joined)
+        XCTAssertFalse(joined.contains(token), joined)
+        XCTAssertFalse(joined.contains("/Users/alice"), joined)
+    }
+
+    func testTimeoutLogIncludesTimedOutFlag() {
+        var logs: [String] = []
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            onLog: { _, message in logs.append(message) },
+            commandRunner: { _, _ in
+                AdbProvisioner.ProcessResult(output: "", exitCode: -1, stderr: "hang", timedOut: true, elapsed: 1.5)
+            })
+        _ = provisioner.deviceState(host: "192.0.2.20")
+        XCTAssertTrue(logs.joined(separator: "\n").contains("timedOut=true"))
+    }
+
+    func testPairingFailureMessageRedactsRawADBOutput() {
+        let token = String(repeating: "cd", count: 32)
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if args.joined(separator: " ").contains("getprop ro.product.model") {
+                    return .init(output: "MiTV-MFFU1\n", exitCode: 0)
+                }
+                if args.joined(separator: " ").contains("am broadcast") {
+                    return .init(
+                        output: "Broadcast completed: result=0, data=\"ERR:token=\(token) /Users/alice/pairing \(String(repeating: "x", count: 300))\"\n",
+                        exitCode: 0)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+        let result = provisioner.pairMonitor(host: "192.0.2.20")
+        guard case .failure(let error) = result else {
+            XCTFail("配对应失败")
+            return
+        }
+        let message = error.localizedDescription
+        XCTAssertTrue(message.contains("<redacted>"), message)
+        XCTAssertFalse(message.contains(token), message)
+        XCTAssertFalse(message.contains("/Users/alice"), message)
+        XCTAssertLessThanOrEqual(message.count, 240)
+    }
+
+    func testUninstallFailureMessageRedactsRawADBOutput() {
+        let token = String(repeating: "ef", count: 32)
+        let provisioner = AdbProvisioner(
+            adbPath: "/nonexistent/adb",
+            serverPort: "5099",
+            commandRunner: { args, _ in
+                let joined = args.joined(separator: " ")
+                if args.contains("get-state") { return .init(output: "device\n", exitCode: 0) }
+                if joined.contains("getprop ro.product.model") {
+                    return .init(output: "MiTV-MFFU1\n", exitCode: 0)
+                }
+                if joined.contains("uninstall") {
+                    return .init(output: "Failure [token=\(token) /Users/alice/uninstall]\n", exitCode: 1)
+                }
+                return .init(output: "", exitCode: 0)
+            })
+        let result = provisioner.uninstallAgent(host: "192.0.2.20")
+        guard case .failure(let error) = result else {
+            XCTFail("卸载应失败")
+            return
+        }
+        let message = error.localizedDescription
+        XCTAssertTrue(message.contains("<redacted>"), message)
+        XCTAssertFalse(message.contains(token), message)
+        XCTAssertFalse(message.contains("/Users/alice"), message)
     }
 }
 

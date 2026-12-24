@@ -33,6 +33,10 @@ struct SettingsView: View {
 
             if state.shouldShowMediaKeyPermissionBanner {
                 permissionBanner
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if state.shouldShowLimitedAccessBackendWarning {
+                limitedAccessBackendWarning
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             OverviewPair {
@@ -46,12 +50,57 @@ struct SettingsView: View {
                     appearanceCard
                     KeyboardShortcutsCard()
                         .id(AppState.SettingsSection.keyboard)
+                    logCard
                 }
             }
         }
+        .animation(AppAnimation.disclosure, value: state.shouldShowMediaKeyPermissionBanner)
+        .animation(AppAnimation.disclosure, value: state.shouldShowLimitedAccessBackendWarning)
         .onAppear { state.refreshAutostartStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshAutostartStatus()
+        }
+        .onDisappear { state.clearLogExportFeedback() }
+    }
+
+    // MARK: - 运行日志
+
+    private var logCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                SettingsRow(
+                    title: "运行日志",
+                    systemImage: "doc.text"
+                ) {
+                    Button {
+                        state.exportLogReport()
+                    } label: {
+                        HStack(spacing: AppSpacing.xs) {
+                            if state.isExportingLogReport {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(state.isExportingLogReport ? "导出中…" : "导出日志…")
+                        }
+                    }
+                    .appButton(prominent: false)
+                    .disabled(state.isExportingLogReport)
+                    .fixedSize()
+                }
+
+                if let error = state.logExportError {
+                    StatusBanner(title: "导出运行日志失败", message: error, level: .error)
+                } else if let url = state.lastLogExportURL {
+                    StatusBanner(
+                        title: "运行日志已导出",
+                        message: url.lastPathComponent,
+                        level: .success,
+                        secondaryActionTitle: "在 Finder 中显示",
+                        secondaryAction: {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                            state.clearLogExportFeedback()
+                        })
+                }
+            }
         }
     }
 
@@ -62,8 +111,25 @@ struct SettingsView: View {
         return StatusBanner(
             title: guide.title, message: guide.message, level: .warning,
             secondaryActionTitle: "重新检测",
-            secondaryAction: { state.refreshMediaKeyPermissionStatus(userInitiated: true) },
+            secondaryAction: {
+                withAnimation(AppAnimation.disclosure) {
+                    state.refreshMediaKeyPermissionStatus(userInitiated: true)
+                }
+            },
             actionTitle: "打开系统设置", action: { state.requestMediaKeyPermission() })
+    }
+
+    private var limitedAccessBackendWarning: some View {
+        StatusBanner(
+            title: "免权限模式后端不可用",
+            message: "HID 映射组件不可用，媒体键暂无法接管。可切换到完整权限模式重试。",
+            level: .warning,
+            actionTitle: "切换到完整权限模式",
+            action: {
+                withAnimation(AppAnimation.disclosure) {
+                    state.setMediaKeyCaptureMode(.fullAccess)
+                }
+            })
     }
 
     // MARK: - 外观与启动
@@ -82,7 +148,6 @@ struct SettingsView: View {
 
                 ControlPicker(
                     title: "关闭主窗口时",
-                    subtitle: "仅关闭窗口时应用会在菜单栏后台运行",
                     systemImage: "xmark.square",
                     options: Self.closeBehaviorOptions,
                     selection: closeBehaviorSelectionBinding
@@ -92,7 +157,6 @@ struct SettingsView: View {
 
                 ControlToggle(
                     title: "登录时自动启动",
-                    subtitle: "登录后自动启动 GPro Copilot",
                     systemImage: "arrow.clockwise.circle",
                     isOn: Binding(get: { state.isAutostartEnabled },
                                   set: { value in state.setAutostart(value) })
@@ -117,7 +181,6 @@ struct SettingsView: View {
                 if state.localCable == nil {
                     ControlToggle(
                         title: "连接时恢复上次亮度与音量",
-                        subtitle: "仅在显示器接入本机时生效，开启亮度跟随时背光由曲线接管",
                         systemImage: "arrow.counterclockwise.circle",
                         isOn: $state.restoreOnConnect
                     )

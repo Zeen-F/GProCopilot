@@ -90,15 +90,21 @@ final class AppUpdateInstallerTests: XCTestCase {
 
     func testDownloadCancellationCleansTemporaryDirectory() async throws {
         let root = try directory()
+        let started = InstallerSignal()
         let installer = AppUpdateInstaller(bundleURL: root.appendingPathComponent("App.app"),
             temporaryRoot: root, isWritable: { _ in true }, download: { _, target, progress in
                 try Data("partial".utf8).write(to: target)
                 progress(0.2)
+                started.fire()
                 try await Task.sleep(for: .seconds(30))
             }, launch: { _ in XCTFail("取消后不得替换") }, terminate: {})
         let info = release(hash: imageHash)
         let task = Task { try await installer.install(info, progress: { _ in }, installing: {}) }
-        try await Task.sleep(for: .milliseconds(50))
+        let deadline = Date().addingTimeInterval(1)
+        while !started.isFired && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(started.isFired, "下载应已进入等待并被取消")
         task.cancel()
         do { try await task.value; XCTFail("应取消") } catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertTrue(try fm.contentsOfDirectory(atPath: root.path).isEmpty)
@@ -149,6 +155,29 @@ final class AppUpdateInstallerTests: XCTestCase {
         XCTAssertFalse(installer.canInstallInPlace(for: release(hash: imageHash)))
     }
 
+    func testRunCommandFailureCarriesRedactedStderrDetail() throws {
+        let token = String(repeating: "ab", count: 32)
+        let script = "printf 'token=\(token) /Users/alice/secret\\n' >&2; exit 7"
+        do {
+            try AppUpdateInstaller.runCommand("/bin/sh", ["-c", script])
+            XCTFail("非零退出应失败")
+        } catch let error as AppUpdateInstallError {
+            guard case .commandFailed(let detail) = error else {
+                XCTFail("应携带命令失败详情：\(error)")
+                return
+            }
+            XCTAssertEqual(detail.executableName, "sh")
+            XCTAssertEqual(detail.exitCode, 7)
+            XCTAssertTrue(detail.stderrTail.contains("<redacted>"), detail.stderrTail)
+            XCTAssertFalse(detail.stderrTail.contains(token), detail.stderrTail)
+            XCTAssertFalse(detail.stderrTail.contains("/Users/alice"), detail.stderrTail)
+            XCTAssertTrue(error.diagnosticDetail?.contains("executable=sh") == true)
+            XCTAssertTrue(error.diagnosticDetail?.contains("exitCode=7") == true)
+        } catch {
+            XCTFail("错误类型不符：\(error)")
+        }
+    }
+
     func testRealReplacementScriptReplacesAndCleansUp() throws {
         try runReplacement(omitStaged: false)
     }
@@ -172,7 +201,7 @@ final class AppUpdateInstallerTests: XCTestCase {
         }
         let old = Process()
         old.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        old.arguments = ["0.4"]
+        old.arguments = ["0.1"]
         try old.run()
         let script = Process()
         script.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -190,6 +219,13 @@ final class AppUpdateInstallerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: backup.path))
         XCTAssertFalse(fm.fileExists(atPath: work.path))
     }
+}
+
+private final class InstallerSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func fire() { lock.lock(); fired = true; lock.unlock() }
+    var isFired: Bool { lock.lock(); defer { lock.unlock() }; return fired }
 }
 
 private final class InstallerEventRecorder: @unchecked Sendable {

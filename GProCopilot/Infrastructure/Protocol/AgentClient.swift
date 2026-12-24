@@ -10,6 +10,9 @@ import CryptoKit
 /// - 关闭只关闭传输并唤醒等待者，不等待 reader 退出。
 final class AgentClient {
 
+    /// 迟到响应日志的 `id -> cmd` 记录上限，超限时淘汰最旧条目。
+    private static let maxTimedOutCommandRecords = 64
+
     struct Response {
         let body: [String: Any]
     }
@@ -29,6 +32,7 @@ final class AgentClient {
     private let handshakeTimeout: TimeInterval
     private let requestTimeout: TimeInterval
     private let writeTimeout: TimeInterval
+    private let log: (LogLevel, String) -> Void
 
     private let sendLock = NSLock()
     private let stateLock = NSLock()
@@ -38,14 +42,21 @@ final class AgentClient {
     private var closing = false
     private var nextID: Int64 = 1
     private var pending: [Int64: Pending] = [:]
+    private var timedOutCommands: [Int64: String] = [:]
+    private var timedOutCommandOrder: [Int64] = []
     private var readerStarted = false
     private var eventHandler: ((AgentStateEvent) -> Void)?
     private var failureHandler: ((AgentClientError) -> Void)?
     private(set) var serverCaps: [String: Any]?
 
     private final class Pending {
+        let command: String
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<Response, AgentClientError>?
+
+        init(command: String) {
+            self.command = command
+        }
     }
 
     init(endpoint: AgentEndpoint,
@@ -53,7 +64,8 @@ final class AgentClient {
          transport: AgentTransport,
          handshakeTimeout: TimeInterval = 5,
          requestTimeout: TimeInterval = 2,
-         writeTimeout: TimeInterval = 5) throws {
+         writeTimeout: TimeInterval = 5,
+         log: @escaping (LogLevel, String) -> Void = { AppLogger.shared.log($0, module: "Protocol", $1) }) throws {
         guard let token = credentials.tokenBytes else {
             throw AgentClientError.credentialsCorrupt
         }
@@ -64,6 +76,7 @@ final class AgentClient {
         self.handshakeTimeout = handshakeTimeout
         self.requestTimeout = requestTimeout
         self.writeTimeout = writeTimeout
+        self.log = log
     }
 
     // MARK: - State
@@ -104,6 +117,8 @@ final class AgentClient {
         currentState = .connecting
         closing = false
         serverCaps = nil
+        timedOutCommands.removeAll()
+        timedOutCommandOrder.removeAll()
         stateLock.unlock()
 
         do {
@@ -114,7 +129,8 @@ final class AgentClient {
             shutdown(failure: error)
             throw error
         } catch {
-            let mapped = AgentClientError.transportFailed(String(describing: error))
+            let mapped = AgentClientError.transportFailure(
+                DiagnosticErrorDetail.from(error: error, stage: .tcpConnect))
             shutdown(failure: mapped)
             throw mapped
         }
@@ -195,7 +211,7 @@ final class AgentClient {
         }
         let id = nextID
         nextID += 1
-        let entry = Pending()
+        let entry = Pending(command: cmd)
         pending[id] = entry
         stateLock.unlock()
 
@@ -208,8 +224,13 @@ final class AgentClient {
             pending.removeValue(forKey: id)
             stateLock.unlock()
             sendLock.unlock()
-            let mapped = (error as? AgentClientError)
-                ?? AgentClientError.transportFailed(String(describing: error))
+            let mapped: AgentClientError
+            if let clientError = error as? AgentClientError {
+                mapped = clientError
+            } else {
+                mapped = .transportFailure(DiagnosticErrorDetail.from(
+                    error: error, stage: .request, command: cmd))
+            }
             shutdown(failure: mapped)
             throw mapped
         }
@@ -218,6 +239,13 @@ final class AgentClient {
         if entry.semaphore.wait(timeout: .now() + (timeout ?? requestTimeout)) == .timedOut {
             stateLock.lock()
             pending.removeValue(forKey: id)
+            if timedOutCommands.updateValue(entry.command, forKey: id) == nil {
+                timedOutCommandOrder.append(id)
+                while timedOutCommandOrder.count > Self.maxTimedOutCommandRecords {
+                    let oldest = timedOutCommandOrder.removeFirst()
+                    timedOutCommands.removeValue(forKey: oldest)
+                }
+            }
             stateLock.unlock()
             throw AgentClientError.requestTimeout
         }
@@ -236,7 +264,9 @@ final class AgentClient {
                 line = try transport.readLine(timeout: 0)
             } catch {
                 if isClosing { return }
-                shutdown(failure: .transportFailed(String(describing: error)))
+                let mapped = (error as? AgentClientError)
+                    ?? .transportFailure(DiagnosticErrorDetail.from(error: error, stage: .idle))
+                shutdown(failure: mapped)
                 return
             }
             guard let line else {
@@ -273,11 +303,19 @@ final class AgentClient {
 
         stateLock.lock()
         let entry = pending.removeValue(forKey: id)
+        var timedOutCommand: String?
+        if entry == nil {
+            timedOutCommand = timedOutCommands.removeValue(forKey: id)
+            if timedOutCommand != nil {
+                timedOutCommandOrder.removeAll { $0 == id }
+            }
+        }
         stateLock.unlock()
 
         guard let entry else {
             // 请求超时后的迟到响应仅记录并丢弃。
-            AppLogger.shared.log(.warn, module: "Protocol", "迟到响应 id=\(id) 已丢弃")
+            let command = timedOutCommand ?? "unknown"
+            log(.warn, "迟到响应 id=\(id) cmd=\(command) 已丢弃")
             return
         }
         entry.result = ok ? .success(Response(body: body))
@@ -323,6 +361,8 @@ final class AgentClient {
         closing = true
         let waiters = pending
         pending.removeAll()
+        timedOutCommands.removeAll()
+        timedOutCommandOrder.removeAll()
         if !wasClosing {
             currentState = failure.map { .failed($0) } ?? .closing
         }

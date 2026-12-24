@@ -10,6 +10,8 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
     var stateReads = 0
     var failWrites = false
     var deviceState = MonitorDeviceState(volume: 40, muted: false, backlight: 60)
+    var muteResponse: MonitorDeviceState?
+    func setMuteResponse(_ value: MonitorDeviceState?) { muteResponse = value }
     var jniValues: [String: String] = [:]
     var applyJniWrites = true
     func setJniValues(_ values: [String: String]) { jniValues = values }
@@ -127,7 +129,11 @@ actor RecordingMonitorSession: MonitorSessionProtocol {
         try record("volume=\(value)")
         return MonitorDeviceState(volume: value, muted: false, backlight: nil)
     }
-    func setMuted(_ muted: Bool) async throws -> MonitorDeviceState { try record("mute=\(muted)"); return MonitorDeviceState(volume: nil, muted: muted, backlight: nil) }
+    func setMuted(_ muted: Bool) async throws -> MonitorDeviceState {
+        try record("mute=\(muted)")
+        if let muteResponse { return muteResponse }
+        return MonitorDeviceState(volume: nil, muted: muted, backlight: nil)
+    }
     func setBacklight(_ value: Int) async throws -> Int { try record("backlight=\(value)"); return value }
     func rampBacklight(to value: Int, durationMs: Int) async throws { try record("ramp=\(value)") }
     func getSettings(_ keys: [String]) async throws -> [String: String] {

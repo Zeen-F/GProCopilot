@@ -32,7 +32,8 @@ final class NWAgentTransport: AgentTransport {
     private var closed = false
     private var receiveStarted = false
     private var framingFailed = false
-    private var failure: Error?
+    private var failure: NWError?
+    private var lastWaitingError: NWError?
 
     func connect(host: String, port: UInt16, timeout: TimeInterval) throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port), port != 0 else {
@@ -41,28 +42,59 @@ final class NWAgentTransport: AgentTransport {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
+        let startedAt = Date()
 
         condition.lock()
-        defer { condition.unlock() }
         connection = conn
+        ready = false
+        closed = false
+        failure = nil
+        lastWaitingError = nil
         conn.stateUpdateHandler = { [weak self] state in
             self?.handleStateChanged(state, connection: conn)
         }
         conn.start(queue: queue)
 
         let deadline = Date().addingTimeInterval(timeout)
+        var timedOut = false
         while !ready && !closed {
             if !condition.wait(until: deadline) {
-                conn.cancel()
-                throw AgentClientError.connectTimeout
+                timedOut = true
+                break
             }
         }
-        if let failure {
-            throw AgentClientError.transportFailed(String(describing: failure))
+        let readySnapshot = ready
+        let failureSnapshot = failure
+        let waitingSnapshot = lastWaitingError
+        if timedOut {
+            closed = true
+            connection = nil
         }
-        guard ready else {
+        condition.unlock()
+
+        if timedOut {
+            let elapsedMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            throw Self.timeoutError(lastWaitingError: waitingSnapshot, elapsedMs: elapsedMs)
+        }
+        if let failureSnapshot {
+            throw AgentClientError.transportFailure(
+                DiagnosticErrorDetail.from(nwError: failureSnapshot, stage: .tcpConnect))
+        }
+        guard readySnapshot else {
             throw AgentClientError.connectionClosed
         }
+    }
+
+    /// 将连接超时与最后一次 `.waiting(NWError)` 根因一起保留。
+    static func timeoutError(lastWaitingError: NWError?, elapsedMs: Int?) -> AgentClientError {
+        guard lastWaitingError != nil else {
+            return .connectTimeout
+        }
+        let detail = DiagnosticErrorDetail.connectTimeout(
+            waitingError: lastWaitingError, elapsedMs: elapsedMs)
+        return .connectTimedOut(detail)
     }
 
     func writeLine(_ line: String, timeout: TimeInterval) throws {
@@ -78,16 +110,25 @@ final class NWAgentTransport: AgentTransport {
 
         let data = Data((line + "\n").utf8)
         let semaphore = DispatchSemaphore(value: 0)
-        var sendError: Error?
+        let result = SendResult()
         conn.send(content: data, completion: .contentProcessed { error in
-            sendError = error
+            result.set(error)
             semaphore.signal()
         })
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-            throw AgentClientError.transportFailed("send timeout")
+            throw AgentClientError.transportFailure(DiagnosticErrorDetail(
+                category: .other,
+                stage: .request,
+                nwErrorDescription: "send timeout",
+                retryable: true))
         }
-        if let sendError {
-            throw AgentClientError.transportFailed(String(describing: sendError))
+        if let sendError = result.error {
+            if let nwError = sendError as? NWError {
+                throw AgentClientError.transportFailure(
+                    DiagnosticErrorDetail.from(nwError: nwError, stage: .request))
+            }
+            throw AgentClientError.transportFailure(
+                DiagnosticErrorDetail.from(error: sendError, stage: .request))
         }
     }
 
@@ -99,7 +140,13 @@ final class NWAgentTransport: AgentTransport {
         while true {
             if framingFailed { throw AgentClientError.malformedResponse }
             if !lines.isEmpty { return lines.removeFirst() }
-            if closed { return nil }
+            if closed {
+                if let failure {
+                    throw AgentClientError.transportFailure(
+                        DiagnosticErrorDetail.from(nwError: failure, stage: .idle))
+                }
+                return nil
+            }
             if timeout > 0 {
                 if !condition.wait(until: deadline) {
                     throw AgentClientError.requestTimeout
@@ -114,8 +161,10 @@ final class NWAgentTransport: AgentTransport {
         condition.lock()
         closed = true
         let conn = connection
+        connection = nil
         condition.broadcast()
         condition.unlock()
+        conn?.stateUpdateHandler = nil
         conn?.cancel()
     }
 
@@ -128,10 +177,14 @@ final class NWAgentTransport: AgentTransport {
             switch state {
             case .ready:
                 ready = true
+                lastWaitingError = nil
                 if !receiveStarted && !closed {
                     receiveStarted = true
                     startReceiving = true
                 }
+            case .waiting(let error):
+                // 记录 ARP 未解析、无路由或本地网络权限受限等底层原因，供超时错误使用。
+                lastWaitingError = error
             case .failed(let error):
                 failure = error
                 closed = true
@@ -160,6 +213,9 @@ final class NWAgentTransport: AgentTransport {
                     self.framingFailed = true
                     self.closed = true
                 }
+            }
+            if let error, self.failure == nil {
+                self.failure = error
             }
             if error != nil || isComplete {
                 self.closed = true
@@ -200,5 +256,23 @@ final class NWAgentTransport: AgentTransport {
             throw AgentClientError.malformedResponse
         }
         return result
+    }
+}
+
+/// 同步 Network 发送回调中的错误，避免调用线程与回调线程无同步读写。
+private final class SendResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedError: Error?
+
+    func set(_ error: Error?) {
+        lock.lock()
+        storedError = error
+        lock.unlock()
+    }
+
+    var error: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedError
     }
 }

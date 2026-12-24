@@ -153,7 +153,7 @@ struct CableKey {
 
 /// 使用 Carbon `RegisterEventHotKey` 注册全局快捷键，无需媒体键接管权限。
 final class GlobalShortcutRegistrar {
-    private static let signature: OSType = 0x4750_524F // 'GPRO'
+    static let signature: OSType = 0x4750_524F // 'GPRO'
 
     private var eventHandler: EventHandlerRef?
     private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
@@ -261,11 +261,14 @@ final class GlobalShortcutRegistrar {
                     nil,
                     &hotKeyID
                 )
-                guard err == noErr else { return err }
-                guard hotKeyID.signature == GlobalShortcutRegistrar.signature else { return OSStatus(eventNotHandledErr) }
+                guard err == noErr else { return OSStatus(eventNotHandledErr) }
                 let registrar = Unmanaged<GlobalShortcutRegistrar>.fromOpaque(userData).takeUnretainedValue()
-                registrar.handleHotKey(id: hotKeyID.id)
-                return noErr
+                return CarbonHotKeyEventRouting.disposition(
+                    hotKeyID: hotKeyID,
+                    expectedSignature: GlobalShortcutRegistrar.signature
+                ) {
+                    registrar.handleHotKey(id: hotKeyID.id)
+                }
             },
             1,
             &eventSpec,
@@ -277,9 +280,10 @@ final class GlobalShortcutRegistrar {
         }
     }
 
-    private func handleHotKey(id: UInt32) {
-        guard let uuid = bindingIDs[id] else { return }
+    private func handleHotKey(id: UInt32) -> Bool {
+        guard let uuid = bindingIDs[id] else { return false }
         dispatch(uuid, local: false)
+        return true
     }
 
     private func dispatch(_ uuid: UUID, local: Bool) {

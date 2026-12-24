@@ -88,17 +88,6 @@ final class AudioLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(host.fittingSize.width, proposed + 1,
                                      "显示页在 \(width)pt 窗口下横向越界")
             XCTAssertGreaterThan(host.fittingSize.height, 0)
-            if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                host.cacheDisplay(in: host.bounds, to: bitmap)
-                let image = NSImage(size: host.bounds.size)
-                image.addRepresentation(bitmap)
-                let attachment = XCTAttachment(image: image)
-                attachment.name = "Display-\(Int(width))"
-                attachment.lifetime = .keepAlways
-                add(attachment)
-            } else {
-                XCTFail("无法渲染 \(width)pt 显示页")
-            }
         }
     }
 

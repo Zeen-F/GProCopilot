@@ -40,6 +40,11 @@ final class AppState: ObservableObject {
     enum SettingsSection { case connection, keyboard }
     @Published var pendingSettingsSection: SettingsSection?
     @Published var menuBarPanelVisible = false
+    @Published var isExportingLogReport = false
+    @Published var lastLogExportURL: URL?
+    @Published var logExportError: String?
+    var dismissExportTask: Task<Void, Never>?
+    var exportFeedbackEpoch: UInt64 = 0
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var sourceSwitchError: String?
     /// 概览/显示页与游戏页分别持有错误，避免跨页文案串台。
@@ -70,12 +75,13 @@ final class AppState: ObservableObject {
     }
 
     let logger: AppLogger
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     private let deviceStateStore: DeviceControlStateStore
     private let hdrController: DisplayHDRController
     private let externalDisplayIDProvider: @MainActor () -> CGDirectDisplayID?
     private let hdrRenegotiationDelay: Duration
     private let hdrScreenChangeSettleDelay: Duration
+    private let persistStateDebounce: Duration
     private var cancellables: Set<AnyCancellable> = []
     private var snapshotTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
@@ -92,18 +98,21 @@ final class AppState: ObservableObject {
     /// 管线 VRR 事务过渡期：期间的画面模式瞬态不得触发控光绑定。
     private var isVRRTransitionActive = false
     private var lastLoadedAt: [String: Date] = [:]
-    private let now: () -> Date
+    let now: () -> Date
+    let appStartedAt: Date
+    let logExportOptions: LogExportOptions
     private var refreshGeneration: UInt64 = 0
     private var loadingGenerations: [String: UInt64] = [:]
     private var refreshAfterFlight: Set<String> = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var activationObservers: [NSObjectProtocol] = []
+    private var screenLockObservers: [NSObjectProtocol] = []
     private var hdrScreenObserver: NSObjectProtocol?
     private let attachmentOverride: (() -> Bool)?
     private var terminateObserver: NSObjectProtocol?
 
     init(session: MonitorSessionProtocol? = nil,
-         provisioner: AdbProvisioner = AdbProvisioner(),
+         provisioner: AdbProvisioner? = nil,
          credentialsStore: AgentCredentialsStore = FileAgentCredentialsStore(),
          defaults: UserDefaults = .standard,
          isMonitorAttached: (() -> Bool)? = nil,
@@ -111,11 +120,16 @@ final class AppState: ObservableObject {
          externalDisplayIDProvider: (@MainActor () -> CGDirectDisplayID?)? = nil,
          hdrRenegotiationDelay: Duration = .seconds(2),
          hdrScreenChangeSettleDelay: Duration = .milliseconds(1200),
+         profileVerifyDelay: Duration = .milliseconds(1800),
+         persistStateDebounce: Duration = .milliseconds(300),
          logger: AppLogger = .shared,
          now: @escaping () -> Date = Date.init,
          loginItemService: LoginItemService? = nil,
-         updateService: AppUpdateService? = nil) {
+         updateService: AppUpdateService? = nil,
+         logExportOptions: LogExportOptions = .default) {
         self.now = now
+        self.appStartedAt = now()
+        self.logExportOptions = logExportOptions
         self.logger = logger
         self.defaults = defaults
         self.loginItemService = loginItemService ?? LoginItemService(defaults: defaults, logger: logger)
@@ -125,11 +139,14 @@ final class AppState: ObservableObject {
         self.restoreOnConnect = defaults.object(forKey: AppPreferenceKey.restoreOnConnect) as? Bool ?? true
         self.autoCheckForUpdates = defaults.object(
             forKey: AppPreferenceKey.updateAutoCheckEnabled) as? Bool ?? true
-        self.provisioner = provisioner
+        self.provisioner = provisioner ?? AdbProvisioner(onLog: { [logger] level, message in
+            logger.log(level, module: "ADB", message)
+        })
         self.attachmentOverride = isMonitorAttached
         self.hdrController = hdrController ?? DisplayHDRController()
         self.hdrRenegotiationDelay = hdrRenegotiationDelay
         self.hdrScreenChangeSettleDelay = hdrScreenChangeSettleDelay
+        self.persistStateDebounce = persistStateDebounce
         let activeSession = session ?? MonitorSession(onLog: { level, message in
             logger.log(level, module: "Session", message)
         })
@@ -137,7 +154,7 @@ final class AppState: ObservableObject {
 
         let conn = ConnectionCoordinator(
             session: activeSession,
-            provisioner: provisioner,
+            provisioner: self.provisioner,
             credentialsStore: credentialsStore,
             defaults: defaults)
         self.connection = conn
@@ -158,7 +175,8 @@ final class AppState: ObservableObject {
             pipeline: pipe,
             defaults: defaults,
             identityProvider: { conn.currentMonitorIdentity },
-            excludeBacklightProvider: { bright.isActive })
+            excludeBacklightProvider: { bright.isActive },
+            verifyDelay: profileVerifyDelay)
         self.presets = presetCoord
 
         self.input = InputCoordinator(pipeline: pipe, defaults: defaults)
@@ -167,12 +185,28 @@ final class AppState: ObservableObject {
         wireCoordinators()
         wireTermination()
         wireWorkspace()
+        wireSystemLock()
         wireActivation()
         wireHDRScreenObserver()
         refreshSystemHDRState()
+        // 必须在启动接管写入新映射之前清理上次异常退出的残留；否则新写入会被误判为残留并删除。
+        reconcileStaleHIDMediaKeyMappingsIfNeeded()
         startPipelines()
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-        logger.log(.info, module: "App", "启动 App \(version) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        logger.log(.info, module: "App",
+                   "启动 App \(version) runId=\(logger.runId) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    }
+
+    /// 生产启动时清理上次异常退出残留的 Limited Access HID 映射；测试宿主不得触碰真实 HID。
+    private func reconcileStaleHIDMediaKeyMappingsIfNeeded() {
+        guard !AppRuntimeEnvironment.isRunningTests else { return }
+        guard defaults.data(forKey: AppPreferenceKey.mediaKeyHIDOwnedMappings) != nil else { return }
+        HIDUserKeyMapper.reconcileStaleOwnedMappings(
+            access: DynamicIOHIDUserKeyMappingAccess(),
+            defaults: defaults,
+            log: { [weak self] level, message in
+                self?.logger.log(level, module: "Input", message)
+            })
     }
 
     deinit {
@@ -181,8 +215,12 @@ final class AppState: ObservableObject {
         hdrToggleTask?.cancel()
         persistStateTask?.cancel()
         confirmedStateTask?.cancel()
+        dismissExportTask?.cancel()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in activationObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in screenLockObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
         if let hdrScreenObserver {
             NotificationCenter.default.removeObserver(hdrScreenObserver)
         }
@@ -195,7 +233,10 @@ final class AppState: ObservableObject {
         connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         connection.$sessionState.sink { [weak self] state in
-            guard let self, !state.isConnected else { return }
+            guard let self else { return }
+            // `@Published` 在 willSet 阶段同步派发，延后到下一轮主线程再读取连接态。
+            Task { @MainActor [weak self] in self?.input.applyMediaKeyTap() }
+            guard !state.isConnected else { return }
             // 会话断开/失效时兜底释放拖动隔离，避免快照广播被永久屏蔽。
             self.isMonitorVolumeDragging = false
             self.isMonitorBacklightDragging = false
@@ -230,6 +271,7 @@ final class AppState: ObservableObject {
 
         connection.onAttachmentChanged = { [weak self] attached in
             guard let self else { return }
+            self.input.applyMediaKeyTap()
             self.refreshSystemHDRState()
             guard attached else { return }
             self.invalidateRefreshes()
@@ -245,6 +287,9 @@ final class AppState: ObservableObject {
         brightness.onEnabledChanged = { [weak self] _ in
             self?.input.applyHotkeys()
         }
+        brightness.onCaptureStateChanged = { [weak self] in
+            self?.input.applyMediaKeyTap()
+        }
 
         input.onLog = { [logger] level, message in logger.log(level, module: "Input", message) }
         input.snapshotProvider = { [weak self] in self?.snapshot ?? .empty }
@@ -253,7 +298,9 @@ final class AppState: ObservableObject {
             return self.localCable?.displayID
         }
         input.adjustCable = { [weak self] parameter, direction, media in
-            self?.connection.adjustCable(parameter, direction: direction, media: media)
+            guard let self else { return }
+            self.connection.adjustCable(parameter, direction: direction,
+                                        mediaStep: media ? self.input.mediaBrightnessStep : nil)
         }
         // Read the current state after @Published has delivered its will-change notifications.
         connection.objectWillChange
@@ -275,6 +322,15 @@ final class AppState: ObservableObject {
         }
         input.isBrightnessSyncActiveProvider = { [weak self] in
             self?.brightness.isActive ?? false
+        }
+        input.isBuiltinBrightnessAvailableProvider = { [weak self] in
+            self?.brightness.isBuiltinAvailable ?? false
+        }
+        input.currentBuiltinBrightnessProvider = { [weak self] in
+            self?.brightness.currentBuiltinBrightness()
+        }
+        input.setBuiltinBrightnessProvider = { [weak self] value in
+            self?.brightness.applyMediaKeyBuiltinBrightness(value) ?? false
         }
         hdrDimming.canControlProvider = { [weak self] in self?.isConnected ?? false }
         hdrDimming.isSuspendedProvider = { [weak self] in
@@ -302,6 +358,7 @@ final class AppState: ObservableObject {
             MainActor.assumeIsolated {
                 self?.logger.log(.info, module: "App", "应用退出")
                 self?.provisioner.shutdown()
+                self?.logger.flush()
             }
         }
     }
@@ -312,14 +369,38 @@ final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.logger.log(.info, module: "App", "系统唤醒，刷新活跃页面")
+                await self.connection.handleSystemWake()
                 self.connection.refreshAttachmentState()
+                self.input.resumeMediaKeyCaptureAfterSystemWake()
                 self.refreshSystemHDRState()
                 self.invalidateRefreshes()
                 self.refreshActivePage()
             }
         })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [logger] _ in
-            logger.log(.info, module: "App", "系统即将睡眠")
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.input.suspendMediaKeyCaptureForSystemSleep()
+                self?.connection.handleSystemSleep()
+                self?.logger.log(.info, module: "App", "系统即将睡眠")
+            }
+        })
+    }
+
+    private func wireSystemLock() {
+        let center = DistributedNotificationCenter.default()
+        screenLockObservers.append(center.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.input.suspendMediaKeyCaptureForScreenLock()
+            }
+        })
+        screenLockObservers.append(center.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.input.resumeMediaKeyCaptureAfterScreenUnlock()
+            }
         })
     }
 
@@ -334,6 +415,9 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     if name == NSWindow.didBecomeMainNotification {
                         guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
+                    }
+                    if name == NSApplication.didBecomeActiveNotification {
+                        self.input.reconcileScreenLockState()
                     }
                     self.refreshMediaKeyPermissionStatus()
                     if !self.isConnected { self.connection.refreshAttachmentState() }
@@ -402,8 +486,9 @@ final class AppState: ObservableObject {
               let deviceId = currentDeviceId else { return }
         let generation = connectionGeneration
         persistStateTask?.cancel()
+        let debounce = persistStateDebounce
         persistStateTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
+            try? await Task.sleep(for: debounce)
             guard !Task.isCancelled, let self, !self.isConnectionInitializing,
                   self.isConnected, self.connectionGeneration == generation,
                   self.currentDeviceId == deviceId else { return }
@@ -457,20 +542,35 @@ final class AppState: ObservableObject {
 
         if let targetBacklight = plan.targetBacklight {
             guard isStillCurrent() else { return }
-            try? await pipeline.setBacklight(
-                targetBacklight,
-                rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
-                debounceMs: 0,
-                userInitiated: false
-            )
+            do {
+                try await pipeline.setBacklight(
+                    targetBacklight,
+                    rampDurationMs: EaseOutQuadRamp.defaultDurationMs,
+                    debounceMs: 0,
+                    userInitiated: false
+                )
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次背光失败（目标 \(targetBacklight)）：\(error.localizedDescription)")
+            }
         }
         if let targetVolume = plan.targetVolume {
             guard isStillCurrent() else { return }
-            try? await pipeline.setVolume(targetVolume, debounceMs: 0)
+            do {
+                try await pipeline.setVolume(targetVolume, debounceMs: 0)
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次音量失败（目标 \(targetVolume)）：\(error.localizedDescription)")
+            }
         }
         if let targetMuted = plan.targetMuted {
             guard isStillCurrent() else { return }
-            try? await pipeline.setMuted(targetMuted)
+            do {
+                try await pipeline.setMuted(targetMuted)
+            } catch {
+                logger.log(.warn, module: "Connection",
+                           "恢复上次静音状态失败（目标 \(targetMuted)）：\(error.localizedDescription)")
+            }
         }
         logger.log(.info, module: "Connection",
                    "连接恢复上次状态：背光=\(plan.targetBacklight.map(String.init) ?? "跳过") 音量=\(plan.targetVolume.map(String.init) ?? "跳过") 静音=\(plan.targetMuted.map(String.init) ?? "跳过")")
@@ -498,6 +598,9 @@ final class AppState: ObservableObject {
 
         presets.startScheduling()
         input.applyHotkeys()
+        if !AppRuntimeEnvironment.isRunningTests {
+            input.startAudioRouteMonitoring()
+        }
 
         Task { [weak self] in
             guard let self else { return }
@@ -583,6 +686,10 @@ final class AppState: ObservableObject {
     }
 
     var savedMonitor: SavedMonitor? { connection.savedMonitor }
+    var lastSleepAt: Date? { connection.lastSleepAt }
+    var lastWakeAt: Date? { connection.lastWakeAt }
+    var lastConnectedAt: Date? { connection.lastConnectedAt }
+    var lastDisconnectedAt: Date? { connection.lastDisconnectedAt }
     var monitorCandidates: [MonitorCandidate] { connection.candidates }
     var isDiscoveringMonitor: Bool { connection.isDiscovering }
     var isMonitorSetupInProgress: Bool { connection.isSetupInProgress }
@@ -846,7 +953,11 @@ final class AppState: ObservableObject {
     }
 
     func setMonitorMuted(_ muted: Bool) {
-        applyOptimisticSnapshot { $0.muted = muted }
+        // 取消静音且当前音量为 0 时不抢先乐观展示 (muted: false, volume: 0)，
+        // 等待管线返回确认快照后一次性刷新 UI。
+        if muted || (snapshot.volume ?? 0) > 0 {
+            applyOptimisticSnapshot { $0.muted = muted }
+        }
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -1261,8 +1372,10 @@ final class AppState: ObservableObject {
 
     // MARK: - 快捷键与媒体键（转发至 InputCoordinator）
 
+    var mediaKeyCaptureMode: MediaKeyCaptureMode { input.captureMode }
     var mediaKeyPermissionGranted: Bool { input.mediaKeyPermissionGranted }
     var shouldShowMediaKeyPermissionBanner: Bool { input.shouldShowMediaKeyPermissionBanner }
+    var shouldShowLimitedAccessBackendWarning: Bool { input.shouldShowLimitedAccessBackendWarning }
     var customHotkeys: [ShortcutBinding] { input.customHotkeys }
     func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws { try input.addCustomHotkey(binding) }
     func updateCustomHotkey(_ binding: ShortcutBinding) throws { try input.updateCustomHotkey(binding) }
@@ -1280,11 +1393,27 @@ final class AppState: ObservableObject {
         get { input.mediaVolumeKeysEnabled }
         set { input.mediaVolumeKeysEnabled = newValue }
     }
+    var mediaBrightnessStep: Int {
+        get { input.mediaBrightnessStep }
+        set { input.mediaBrightnessStep = newValue }
+    }
+    var mediaVolumeStep: Int {
+        get { input.mediaVolumeStep }
+        set { input.mediaVolumeStep = newValue }
+    }
+    var mediaBrightnessTargetMode: BrightnessKeyTargetMode {
+        get { input.mediaBrightnessTargetMode }
+        set { input.mediaBrightnessTargetMode = newValue }
+    }
 
+    func setMediaKeyCaptureMode(_ mode: MediaKeyCaptureMode) {
+        input.setMediaKeyCaptureMode(mode)
+    }
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
         input.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
     }
     func requestMediaKeyPermission() { input.requestMediaKeyPermission() }
+    func shutdownMediaKeyCapture() { input.shutdownCaptureBackends() }
 
     // MARK: - 系统工具与日志
 

@@ -1,41 +1,104 @@
 import AppKit
+import Combine
 import Foundation
 
 /// 负责全局快捷键、硬件媒体亮度/音量键拦截与 HUD/OSD 反馈。
 /// 不包含画质/VRR 自动记忆规则。
+/// 媒体键捕获生命周期委托给 `MediaKeyCaptureCoordinator`，本类作为 `AppState` 的单一门面。
 @MainActor
 final class InputCoordinator: ObservableObject {
     // MARK: - 快捷键与媒体键配置
 
     @Published private(set) var customHotkeys: [ShortcutBinding]
-    @Published var mediaKeyPermissionGranted: Bool
     @Published var mediaBrightnessKeysEnabled: Bool {
         didSet {
             defaults.set(mediaBrightnessKeysEnabled, forKey: AppPreferenceKey.mediaBrightness)
-            applyMediaKeyTap()
+            mediaKeyCapture.applyMediaKeyTap()
         }
     }
 
     @Published var mediaVolumeKeysEnabled: Bool {
         didSet {
             defaults.set(mediaVolumeKeysEnabled, forKey: AppPreferenceKey.mediaVolume)
-            applyMediaKeyTap()
+            mediaKeyCapture.applyMediaKeyTap()
+        }
+    }
+
+    /// 自定义媒体键步长：`0` 表示系统默认 16 档，`1...100` 为百分比步长。
+    @Published var mediaBrightnessStep: Int {
+        didSet {
+            let normalized = Self.normalizedStep(mediaBrightnessStep)
+            if normalized != mediaBrightnessStep { mediaBrightnessStep = normalized }
+            defaults.set(normalized, forKey: AppPreferenceKey.mediaBrightnessStep)
+        }
+    }
+
+    @Published var mediaVolumeStep: Int {
+        didSet {
+            let normalized = Self.normalizedStep(mediaVolumeStep)
+            if normalized != mediaVolumeStep { mediaVolumeStep = normalized }
+            defaults.set(normalized, forKey: AppPreferenceKey.mediaVolumeStep)
+        }
+    }
+
+    @Published var mediaBrightnessTargetMode: BrightnessKeyTargetMode {
+        didSet {
+            defaults.set(mediaBrightnessTargetMode.rawValue,
+                         forKey: AppPreferenceKey.mediaBrightnessTargetMode)
+            mediaKeyCapture.applyMediaKeyTap()
         }
     }
 
     var onLog: ((LogLevel, String) -> Void)?
-    var showHUD: (String, String) -> Void = { TopCapsuleHUD.shared.showStatus(title: $0, value: $1) }
+    var showHUD: (String, String, String) -> Void = {
+        TopCapsuleHUD.shared.showStatus(symbol: $0, title: $1, value: $2)
+    }
+    var showLevelHUD: (String, String, Double, String) -> Void = {
+        TopCapsuleHUD.shared.showLevel(symbol: $0, title: $1, fraction: $2, valueText: $3)
+    }
     /// 自动匹配关键字（EDID 产品名 + 已识别机型名 + 注册表产品名）。
     /// 为空表示不做设备过滤，只保留连接/挂载判断。
-    var autoMatchKeywordsProvider: (@MainActor () -> [String])?
+    var autoMatchKeywordsProvider: (@MainActor () -> [String])? {
+        get { mediaKeyCapture.autoMatchKeywordsProvider }
+        set { mediaKeyCapture.autoMatchKeywordsProvider = newValue }
+    }
     private var lastNonOffLightMode = 0
     var snapshotProvider: (@MainActor () -> MonitorSnapshot)?
-    var canControlProvider: (@MainActor () -> Bool)?
+    var canControlProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.canControlProvider }
+        set { mediaKeyCapture.canControlProvider = newValue }
+    }
     /// 目标显示器是否通过线缆挂载到本机；媒体键只在挂载时接管，避免误控其他外接屏。
-    var isTargetAttachedProvider: (@MainActor () -> Bool)?
-    var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)?
+    var isTargetAttachedProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.isTargetAttachedProvider }
+        set { mediaKeyCapture.isTargetAttachedProvider = newValue }
+    }
+    var isBrightnessSyncActiveProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.isBrightnessSyncActiveProvider }
+        set { mediaKeyCapture.isBrightnessSyncActiveProvider = newValue }
+    }
+    var isBuiltinBrightnessAvailableProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.isBuiltinBrightnessAvailableProvider }
+        set { mediaKeyCapture.isBuiltinBrightnessAvailableProvider = newValue }
+    }
+    var currentBuiltinBrightnessProvider: (@MainActor () -> Double?)?
+    var setBuiltinBrightnessProvider: (@MainActor (Double) -> Bool)?
     var onUserBacklightAdjusted: ((Int) -> Void)?
-    var cableBrightnessDisplay: (() -> CGDirectDisplayID?)?
+    /// 当前系统默认音频输出是否匹配目标显示器；未注入时实时查询 CoreAudio。
+    var audioOutputMatchesProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.audioOutputMatchesProvider }
+        set { mediaKeyCapture.audioOutputMatchesProvider = newValue }
+    }
+    /// 除目标外接屏外是否还有其它外接屏；未注入时按当前 NSScreen 实时计算。
+    var hasOtherExternalDisplayProvider: (@MainActor () -> Bool)? {
+        get { mediaKeyCapture.hasOtherExternalDisplayProvider }
+        set { mediaKeyCapture.hasOtherExternalDisplayProvider = newValue }
+    }
+
+    var cableBrightnessDisplay: (@MainActor () -> CGDirectDisplayID?)? {
+        get { mediaKeyCapture.cableBrightnessDisplay }
+        set { mediaKeyCapture.cableBrightnessDisplay = newValue }
+    }
     var adjustCable: ((CableParameter, Int, Bool) -> Void)?
     @Published private(set) var unavailableCableKeys: [String] = []
     @Published var cableKeysEnabled: Bool {
@@ -62,68 +125,104 @@ final class InputCoordinator: ObservableObject {
     private let pipeline: ControlPipeline
     private let defaults: UserDefaults
     private let shortcutRegistrar: GlobalShortcutRegistrar
-    private let mediaKeyTap: MediaKeyTap
-    private let permissionStatusProvider: () -> MediaKeyPermissionStatus
+    let mediaKeyCapture: MediaKeyCaptureCoordinator
+    private var cancellables = Set<AnyCancellable>()
 
-    init(pipeline: ControlPipeline, defaults: UserDefaults = .standard,
-         permissionStatusProvider: (() -> MediaKeyPermissionStatus)? = nil) {
+    // MARK: - 媒体键捕获门面转发
+
+    var mediaKeyTap: MediaKeyTap { mediaKeyCapture.mediaKeyTap }
+    var captureMode: MediaKeyCaptureMode { mediaKeyCapture.captureMode }
+    var mediaKeyPermissionGranted: Bool { mediaKeyCapture.mediaKeyPermissionGranted }
+    var isCaptureSuspended: Bool { mediaKeyCapture.isCaptureSuspended }
+
+    init(pipeline: ControlPipeline,
+         defaults: UserDefaults = .standard,
+         captureDependencies: MediaKeyCaptureDependencies = .live) {
         self.pipeline = pipeline
         self.defaults = defaults
-        let registrar = GlobalShortcutRegistrar()
-        let tap = MediaKeyTap()
-        self.shortcutRegistrar = registrar
-        self.mediaKeyTap = tap
-        let statusProvider = permissionStatusProvider ?? { tap.permissionStatus }
-        self.permissionStatusProvider = statusProvider
-        self.mediaKeyPermissionGranted = statusProvider().isGranted
-        self.customHotkeys = Self.loadJSON([ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
+        self.shortcutRegistrar = GlobalShortcutRegistrar()
+        self.mediaKeyCapture = MediaKeyCaptureCoordinator(
+            defaults: defaults,
+            dependencies: captureDependencies)
+        self.customHotkeys = Self.loadJSON(
+            [ShortcutBinding].self, key: AppPreferenceKey.shortcuts, from: defaults) ?? []
         self.cableKeysEnabled = defaults.object(forKey: AppPreferenceKey.cableKeys) as? Bool ?? true
         self.mediaBrightnessKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaBrightness)
         self.mediaVolumeKeysEnabled = defaults.bool(forKey: AppPreferenceKey.mediaVolume)
+        self.mediaBrightnessStep = Self.normalizedStep(
+            defaults.integer(forKey: AppPreferenceKey.mediaBrightnessStep))
+        self.mediaVolumeStep = Self.normalizedStep(
+            defaults.integer(forKey: AppPreferenceKey.mediaVolumeStep))
+        self.mediaBrightnessTargetMode = BrightnessKeyTargetMode(
+            rawValue: defaults.string(forKey: AppPreferenceKey.mediaBrightnessTargetMode) ?? "")
+            ?? .followMouse
 
+        mediaKeyCapture.preferencesProvider = { [weak self] in
+            guard let self else {
+                return MediaKeyCapturePreferences(
+                    brightnessKeysEnabled: false,
+                    volumeKeysEnabled: false,
+                    brightnessTargetMode: .followMouse)
+            }
+            return MediaKeyCapturePreferences(
+                brightnessKeysEnabled: mediaBrightnessKeysEnabled,
+                volumeKeysEnabled: mediaVolumeKeysEnabled,
+                brightnessTargetMode: mediaBrightnessTargetMode)
+        }
+        mediaKeyCapture.onLog = { [weak self] level, message in
+            self?.onLog?(level, message)
+        }
+        mediaKeyCapture.onTrigger = { [weak self] kind in
+            await self?.handleMediaKeyTrigger(kind)
+        }
+        mediaKeyCapture.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        .store(in: &cancellables)
         wireInputHandlers()
     }
 
     deinit {
+        cancellables.removeAll()
         shortcutRegistrar.stop()
-        mediaKeyTap.stop()
     }
 
     // MARK: - 权限与注册
 
-    /// 有线亮度可用时，保留 Agent 的跟随偏好，但不让它占用有线显示器的亮度键。
-    private var brightnessFollowOwnsKeys: Bool {
-        cableBrightnessDisplay?() == nil && isBrightnessSyncActiveProvider?() == true
-    }
-
     /// 是否至少开启了一项需要 `CGEventTap` 接管的媒体键功能。
-    var requiresMediaKeyPermission: Bool {
-        (mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys) || mediaVolumeKeysEnabled
+    var requiresMediaKeyPermission: Bool { mediaKeyCapture.requiresMediaKeyPermission }
+
+    /// 仅完整权限模式且已开启媒体键接管但缺少权限时展示权限横幅。
+    var shouldShowMediaKeyPermissionBanner: Bool {
+        mediaKeyCapture.shouldShowMediaKeyPermissionBanner
     }
 
-    /// 媒体键接管已开启但缺少权限时展示权限横幅。
-    var shouldShowMediaKeyPermissionBanner: Bool {
-        requiresMediaKeyPermission && !mediaKeyPermissionGranted
+    /// 免权限后端底层不可用时引导用户切回完整权限模式。
+    var shouldShowLimitedAccessBackendWarning: Bool {
+        mediaKeyCapture.shouldShowLimitedAccessBackendWarning
+    }
+
+    /// 供诊断日志记录的当前激活后端状态；只读，不触发权限探测。
+    var mediaKeyBackendDiagnosticStatus: String {
+        mediaKeyCapture.mediaKeyBackendDiagnosticStatus
+    }
+
+    /// 只读完整权限快照，供环境诊断采集；不会触发系统授权弹窗。
+    var mediaKeyPermissionStatus: MediaKeyPermissionStatus {
+        mediaKeyCapture.mediaKeyPermissionStatus
     }
 
     func refreshMediaKeyPermissionStatus(userInitiated: Bool = false) {
-        let status = permissionStatusProvider()
-        let granted = status.isGranted
-        if userInitiated {
-            onLog?(.info, status.diagnostic(bundlePath: Bundle.main.bundlePath))
-        }
-        let changed = mediaKeyPermissionGranted != granted
-        mediaKeyPermissionGranted = granted
-        if changed {
-            onLog?(granted ? .info : .warn, granted
-                   ? "媒体键接管权限已授权，正在重新注册监听"
-                   : "媒体键接管权限已撤销，媒体键接管将失效")
-        }
-        if granted { applyMediaKeyTap() }
+        mediaKeyCapture.refreshMediaKeyPermissionStatus(userInitiated: userInitiated)
     }
 
     func requestMediaKeyPermission() {
-        MediaKeyTap.requestPermission()
+        mediaKeyCapture.requestMediaKeyPermission()
+    }
+
+    /// 运行时切换接管模式：立即落盘，先彻底停止旧后端，再激活新后端。
+    func setMediaKeyCaptureMode(_ mode: MediaKeyCaptureMode) {
+        mediaKeyCapture.setMediaKeyCaptureMode(mode)
     }
 
     func addCustomHotkey(_ binding: ShortcutBinding = ShortcutBinding(action: .localDimmingToggle)) throws {
@@ -167,27 +266,48 @@ final class InputCoordinator: ObservableObject {
 
     func applyHotkeys() {
         syncShortcuts()
-        applyMediaKeyTap()
+        mediaKeyCapture.applyMediaKeyTap()
     }
 
-    private func applyMediaKeyTap() {
-        var enabledKeys: Set<MediaKeyKind> = []
-        if mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys {
-            enabledKeys.insert(.brightnessUp)
-            enabledKeys.insert(.brightnessDown)
-        }
-        if mediaVolumeKeysEnabled {
-            enabledKeys.insert(.volumeUp)
-            enabledKeys.insert(.volumeDown)
-            enabledKeys.insert(.mute)
-        }
+    func applyMediaKeyTap() {
+        mediaKeyCapture.applyMediaKeyTap()
+    }
 
-        if !mediaKeyTap.configure(enabledKeys: enabledKeys) {
-            mediaKeyPermissionGranted = false
-            onLog?(.error, "媒体键 CGEventTap 启动失败，请检查系统权限")
-        } else if !enabledKeys.isEmpty {
-            mediaKeyPermissionGranted = true
-        }
+    /// 按当前状态生成 Limited Access 事前捕获计划。
+    func currentCapturePlan() -> MediaKeyCapturePlan {
+        mediaKeyCapture.currentCapturePlan()
+    }
+
+    /// 监听 CoreAudio 默认输出设备变化并重算捕获计划。
+    func startAudioRouteMonitoring() {
+        mediaKeyCapture.startAudioRouteMonitoring()
+    }
+
+    // MARK: - 系统锁定 / 休眠暂停与恢复
+
+    func suspendMediaKeyCaptureForScreenLock() {
+        mediaKeyCapture.suspendMediaKeyCaptureForScreenLock()
+    }
+
+    func suspendMediaKeyCaptureForSystemSleep() {
+        mediaKeyCapture.suspendMediaKeyCaptureForSystemSleep()
+    }
+
+    func resumeMediaKeyCaptureAfterScreenUnlock() {
+        mediaKeyCapture.resumeMediaKeyCaptureAfterScreenUnlock()
+    }
+
+    func resumeMediaKeyCaptureAfterSystemWake() {
+        mediaKeyCapture.resumeMediaKeyCaptureAfterSystemWake()
+    }
+
+    /// 应用激活时以系统会话锁屏状态对账，兜底偶发丢失的解锁通知。
+    func reconcileScreenLockState() {
+        mediaKeyCapture.reconcileScreenLockState()
+    }
+
+    func shutdownCaptureBackends() {
+        mediaKeyCapture.shutdownCaptureBackends()
     }
 
     private func wireInputHandlers() {
@@ -203,60 +323,23 @@ final class InputCoordinator: ObservableObject {
                 await self.triggerCustomHotkey(binding.action)
             }
         }
-        mediaKeyTap.onTapDisabled = { [weak self] in
-            Task { @MainActor [weak self] in self?.refreshMediaKeyPermissionStatus() }
-        }
-        mediaKeyTap.shouldHandle = { [weak self] kind in
-            guard let self else { return false }
-            return MainActor.assumeIsolated {
-                self.shouldInterceptMediaKey(kind)
-            }
-        }
-        mediaKeyTap.onTrigger = { [weak self] kind in
-            Task { @MainActor [weak self] in
-                await self?.handleMediaKeyTrigger(kind)
-            }
-        }
     }
 
-    private func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
-        if kind.isBrightness, let target = cableBrightnessDisplay?() {
-            guard mediaBrightnessKeysEnabled else { return false }
-            let mouse = NSEvent.mouseLocation
-            return NSScreen.screens.contains { screen in
-                let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-                return screen.frame.contains(mouse) && id?.uint32Value == target
-            }
-        }
-        return MediaKeyInterception.shouldHandle(
-            kind: kind,
-            canControl: canControlProvider?() ?? false,
-            targetAttached: isTargetAttachedProvider?() ?? true,
-            brightnessKeysEnabled: mediaBrightnessKeysEnabled,
-            volumeKeysEnabled: mediaVolumeKeysEnabled,
-            brightnessSyncActive: isBrightnessSyncActiveProvider?() ?? false,
-            mouseOnTargetMonitor: isMouseOnTargetMonitor(),
-            audioOutputMatches: isAudioOutputTargetMonitor())
+    func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
+        mediaKeyCapture.shouldInterceptMediaKey(kind)
     }
 
-    /// 鼠标所在屏幕是不是目标外接显示器（严格排除内建屏，避免与系统原生亮度控制冲突）。
-    private func isMouseOnTargetMonitor() -> Bool {
-        let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
-            return false
-        }
-        let keywords = autoMatchKeywordsProvider?() ?? []
-        let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
-            .map { CGDirectDisplayID($0.uint32Value) } ?? 0
-        let isBuiltin = screenID != 0 && CGDisplayIsBuiltin(screenID) != 0
-        let targetID = DisplayHDRProbe.targetExternalDisplayID(keywords: keywords)
-        return Self.isMouseOnTargetMonitor(
-            screenDisplayID: screenID,
+    static func brightnessTargetScreen(screenDisplayID: CGDirectDisplayID,
+                                       isBuiltin: Bool,
+                                       screenName: String?,
+                                       targetDisplayID: CGDirectDisplayID?,
+                                       keywords: [String]) -> BrightnessTargetScreen {
+        MediaKeyScreenRouting.brightnessTargetScreen(
+            screenDisplayID: screenDisplayID,
             isBuiltin: isBuiltin,
-            screenName: screen.localizedName,
-            targetDisplayID: targetID,
-            keywords: keywords
-        )
+            screenName: screenName,
+            targetDisplayID: targetDisplayID,
+            keywords: keywords)
     }
 
     static func isMouseOnTargetMonitor(screenDisplayID: CGDirectDisplayID,
@@ -264,23 +347,20 @@ final class InputCoordinator: ObservableObject {
                                        screenName: String?,
                                        targetDisplayID: CGDirectDisplayID?,
                                        keywords: [String]) -> Bool {
-        guard !isBuiltin else { return false }
-        if let targetDisplayID, targetDisplayID != 0, screenDisplayID != 0 {
-            return screenDisplayID == targetDisplayID
-        }
-        return MonitorAutoMatch.matches(screenName, keywords: keywords)
-    }
-
-    /// 当前默认音频输出是不是显示器（含 eqMac 之类带后缀的转发设备）。
-    private func isAudioOutputTargetMonitor() -> Bool {
-        SystemAudioRoute.defaultOutputMatches(keywords: autoMatchKeywordsProvider?() ?? [])
+        MediaKeyScreenRouting.isMouseOnTargetMonitor(
+            screenDisplayID: screenDisplayID,
+            isBuiltin: isBuiltin,
+            screenName: screenName,
+            targetDisplayID: targetDisplayID,
+            keywords: keywords)
     }
 
     // MARK: - 媒体键与快捷键触发分发
 
-    private func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
-        if kind.isBrightness, cableBrightnessDisplay?() != nil {
-            adjustCable?(.brightness, kind == .brightnessUp ? 1 : -1, true)
+    func handleMediaKeyTrigger(_ kind: MediaKeyKind) async {
+        if cableBrightnessDisplay?() != nil {
+            guard kind.isBrightness else { return }
+            handleBrightnessMediaKey(direction: kind == .brightnessUp ? 1 : -1, snapshot: .empty)
             return
         }
         guard canControlProvider?() ?? false else {
@@ -291,15 +371,36 @@ final class InputCoordinator: ObservableObject {
 
         switch kind {
         case .brightnessUp:
-            adjustBacklightByMediaKey(direction: 1, current: snap.backlight ?? 50)
+            handleBrightnessMediaKey(direction: 1, snapshot: snap)
         case .brightnessDown:
-            adjustBacklightByMediaKey(direction: -1, current: snap.backlight ?? 50)
+            handleBrightnessMediaKey(direction: -1, snapshot: snap)
         case .volumeUp:
             adjustVolumeByMediaKey(direction: 1, current: snap.volume ?? 50)
         case .volumeDown:
             adjustVolumeByMediaKey(direction: -1, current: snap.volume ?? 50)
         case .mute:
             toggleMuteByMediaKey(currentMuted: snap.muted ?? false, currentVolume: snap.volume ?? 50)
+        }
+    }
+
+    private func handleBrightnessMediaKey(direction: Int, snapshot: MonitorSnapshot) {
+        let target = BrightnessKeyRouting.target(
+            syncEnabled: mediaKeyCapture.brightnessSyncActive,
+            focusAllowed: mediaBrightnessKeysEnabled,
+            targetMode: mediaBrightnessTargetMode,
+            currentScreen: mediaKeyCapture.currentBrightnessScreen(),
+            builtinAvailable: isBuiltinBrightnessAvailableProvider?() ?? false)
+        switch target {
+        case .externalTarget:
+            if cableBrightnessDisplay?() != nil {
+                adjustCable?(.brightness, direction, true)
+            } else {
+                adjustBacklightByMediaKey(direction: direction, current: snapshot.backlight ?? 50)
+            }
+        case .builtin:
+            adjustBuiltinBrightnessByMediaKey(direction: direction)
+        case .otherExternal, .none:
+            break
         }
     }
 
@@ -320,13 +421,13 @@ final class InputCoordinator: ObservableObject {
                 let current = min(max(snap.localDimming ?? 0, 0), 3)
                 let next = action == .localDimmingToggle ? (current == 0 ? 3 : 0) : (current + 1) % 4
                 try await pipeline.setLocalDimming(next)
-                showHUD("精密控光", ["关", "低", "中", "高"][next])
+                showHUD("square.stack.3d.up", "精密控光", ["关", "低", "中", "高"][next])
             case .ambientLightToggle, .ambientLightCycle:
                 let current = snap.lightMode ?? 4
                 let next = action == .ambientLightToggle ? (current == 4 ? lastNonOffLightMode : 4) : (current + 1) % 5
                 try await pipeline.setLightMode(next)
                 if next != 4 { lastNonOffLightMode = next }
-                showHUD("氛围灯", ControlOptionCatalog.AmbientLight.modeLabel(for: next))
+                showHUD("lightbulb.fill", "氛围灯", ControlOptionCatalog.AmbientLight.modeLabel(for: next))
             }
         } catch { onLog?(.error, "快捷键写入失败 \(error.localizedDescription)") }
     }
@@ -340,33 +441,76 @@ final class InputCoordinator: ObservableObject {
 
     /// 背光：16 档刻度，最低 1%，不会卡在 0。
     private func adjustBacklightByMediaKey(direction: Int, current: Int) {
-        let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100)
-        TopCapsuleHUD.shared.showLevel(symbol: "sun.max.fill", title: "背光",
-                                       fraction: MediaKeyLevels.fraction(target),
-                                       valueText: "\(target)%")
+        let target = MediaKeyLevels.target(current: current, direction: direction, range: 1...100,
+                                           customStep: mediaBrightnessStep)
+        showLevelHUD(MediaKeyLevels.backlightSymbol(isBuiltin: false), "背光",
+                     MediaKeyLevels.fraction(target), "\(target)%")
         onUserBacklightAdjusted?(target)
         performWrite { [self] in
             try await pipeline.setBacklight(target, rampDurationMs: 220, debounceMs: 40, userInitiated: true)
         }
     }
 
+    /// 内建屏背光：同样按 1...100 步进，写入归一化值且不触发外接背光校准。
+    private func adjustBuiltinBrightnessByMediaKey(direction: Int) {
+        guard let current = currentBuiltinBrightnessProvider?() else { return }
+        let target = MediaKeyLevels.builtinTarget(currentNormalized: current,
+                                                  direction: direction,
+                                                  customStep: mediaBrightnessStep)
+        let normalized = MediaKeyLevels.builtinNormalized(forPercent: target)
+        guard setBuiltinBrightnessProvider?(normalized) == true else { return }
+        showLevelHUD(MediaKeyLevels.backlightSymbol(isBuiltin: true), "内建屏幕亮度",
+                     MediaKeyLevels.fraction(target), "\(target)%")
+    }
+
     /// 音量：16 档刻度，0% 与 100% 各占一格端点。
     private func adjustVolumeByMediaKey(direction: Int, current: Int) {
-        let target = MediaKeyLevels.target(current: current, direction: direction, range: 0...100)
-        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.volumeSymbol(value: target, muted: false),
-                                       title: "音量",
-                                       fraction: MediaKeyLevels.fraction(target),
-                                       valueText: "\(target)%")
+        let target = MediaKeyLevels.target(current: current, direction: direction, range: 0...100,
+                                           customStep: mediaVolumeStep)
+        showLevelHUD(MediaKeyLevels.volumeSymbol(value: target, muted: false), "音量",
+                     MediaKeyLevels.fraction(target), "\(target)%")
         performWrite { [self] in try await pipeline.setVolume(target, debounceMs: 40) }
     }
 
     private func toggleMuteByMediaKey(currentMuted: Bool, currentVolume: Int) {
         let next = !currentMuted
-        TopCapsuleHUD.shared.showLevel(symbol: MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next),
-                                       title: "静音",
-                                       fraction: next ? 0 : MediaKeyLevels.fraction(currentVolume),
-                                       valueText: next ? "静音" : "\(currentVolume)%")
-        performWrite { [self] in try await pipeline.setMuted(next) }
+        if !next && currentVolume == 0 {
+            // 当前音量为 0 时取消静音：Agent 会短轮询恢复真实音量后再返回首包，
+            // 不在按键瞬间弹 0%，确认快照到达后只弹出一次最终音量。
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.pipeline.setMuted(false)
+                } catch {
+                    self.onLog?(.error, "输入写入失败 \(error.localizedDescription)")
+                    return
+                }
+                let snapshot = await self.pipeline.snapshot
+                guard snapshot.muted == false else { return }
+                let volume = snapshot.volume ?? 0
+                self.showLevelHUD(MediaKeyLevels.volumeSymbol(value: volume, muted: false), "静音",
+                                  MediaKeyLevels.fraction(volume), "\(volume)%")
+            }
+            return
+        }
+        showLevelHUD(MediaKeyLevels.volumeSymbol(value: currentVolume, muted: next), "静音",
+                     next ? 0 : MediaKeyLevels.fraction(currentVolume),
+                     next ? "静音" : "\(currentVolume)%")
+        performWrite { [self] in
+            try await pipeline.setMuted(next)
+            guard !next else { return }
+            // 显示器固件/Android AudioManager 可能在取消静音后才异步恢复音量，
+            // 确认后的真实音量与按键瞬间展示值不同时补刷一次 HUD。
+            let snapshot = await pipeline.snapshot
+            guard snapshot.muted == false, let volume = snapshot.volume,
+                  volume != currentVolume else { return }
+            showLevelHUD(MediaKeyLevels.volumeSymbol(value: volume, muted: false), "静音",
+                         MediaKeyLevels.fraction(volume), "\(volume)%")
+        }
+    }
+
+    private static func normalizedStep(_ value: Int) -> Int {
+        min(max(value, 0), 100)
     }
 
     private static func loadJSON<T: Decodable>(_ type: T.Type, key: String, from defaults: UserDefaults) -> T? {

@@ -3,19 +3,27 @@ import SwiftUI
 /// 媒体键接管开关与自定义快捷键列表。
 struct KeyboardShortcutsCard: View {
     @EnvironmentObject private var state: AppState
+    @State private var isAdvancedSettingsPresented = false
     @State private var error: String?
 
     var body: some View {
         SettingsSurface {
             VStack(alignment: .leading, spacing: AppSpacing.md) {
                 CardHeader(title: "键盘与快捷键", systemImage: "keyboard") {
-                    if state.localCable == nil {
-                        Button("添加快捷键", systemImage: "plus") {
-                            do { try state.addCustomHotkey(); error = nil }
-                            catch { self.error = error.localizedDescription }
+                    HStack(spacing: AppSpacing.xs) {
+                        if state.localCable == nil {
+                            Button("+ 快捷键") {
+                                do { try state.addCustomHotkey(); error = nil }
+                                catch { self.error = error.localizedDescription }
+                            }
+                            .appButton()
                         }
-                        .appButton()
+                        if state.localCable == nil || state.connection.cableValues?.brightness != nil {
+                            Button("高级") { isAdvancedSettingsPresented = true }
+                                .appButton()
+                        }
                     }
+                    .fixedSize()
                 }
 
                 if state.localCable != nil {
@@ -38,7 +46,7 @@ struct KeyboardShortcutsCard: View {
                         if values.brightness != nil {
                             CardDivider()
                             ControlToggle(title: "使用 Mac 亮度键",
-                                          subtitle: "仅在指针位于所选外接屏时生效。需授予辅助功能权限。",
+                                          subtitle: "可在「高级」中选择作用屏幕和调节步长。",
                                           systemImage: "sun.max", isOn: $state.mediaBrightnessKeysEnabled)
                         }
                     } else {
@@ -51,6 +59,11 @@ struct KeyboardShortcutsCard: View {
                     customHotkeys
                 }
             }
+            .clipped()
+        }
+        .sheet(isPresented: $isAdvancedSettingsPresented) {
+            MediaKeyAdvancedSettingsSheet()
+                .presentationBackground(Color.clear)
         }
     }
 
@@ -58,27 +71,25 @@ struct KeyboardShortcutsCard: View {
 
     private var mediaKeys: some View {
         VStack(alignment: .leading, spacing: AppSpacing.xs) {
-            ControlToggle(title: "亮度键控制显示器背光",
+            ControlToggle(title: "接管系统亮度键",
                           systemImage: "sun.max",
-                          isOn: $state.mediaBrightnessKeysEnabled,
-                          isEnabled: !state.brightness.isActive)
+                          isOn: Binding(
+                              get: { state.mediaBrightnessKeysEnabled },
+                              set: { newValue in
+                                  withAnimation(AppAnimation.disclosure) {
+                                      state.mediaBrightnessKeysEnabled = newValue
+                                  }
+                              }))
 
-            if state.brightness.isActive {
-                Text("已由内建屏亮度跟随接管")
-                    .font(AppTypography.helper)
-                    .foregroundStyle(AppColors.tertiaryText)
-                    .padding(.leading, 25)
-            }
-
-            ControlToggle(title: "音量键控制显示器音量",
+            ControlToggle(title: "接管系统音量键",
                           systemImage: "speaker.wave.2",
-                          isOn: $state.mediaVolumeKeysEnabled)
-
-            Text("自动匹配当前显示器与音频输出，使用系统默认 16 档步长。")
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 25)
+                          isOn: Binding(
+                              get: { state.mediaVolumeKeysEnabled },
+                              set: { newValue in
+                                  withAnimation(AppAnimation.disclosure) {
+                                      state.mediaVolumeKeysEnabled = newValue
+                                  }
+                              }))
         }
     }
 
@@ -86,23 +97,36 @@ struct KeyboardShortcutsCard: View {
 
     @ViewBuilder
     private var customHotkeys: some View {
-        if state.customHotkeys.isEmpty {
-            Text("未配置自定义快捷键。可按需添加精密控光或氛围灯的快捷切换。")
-                .font(AppTypography.helper)
-                .foregroundStyle(AppColors.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        ForEach(state.customHotkeys) { binding in
-            VStack(alignment: .leading, spacing: AppSpacing.xs) {
-                HStack(spacing: AppSpacing.sm) {
-                    actionPicker(binding)
-                    deleteButton(binding)
-                }
-                recorder(binding)
+        VStack(alignment: .leading, spacing: AppSpacing.xs) {
+            if state.customHotkeys.isEmpty {
+                Text("暂无自定义快捷键")
+                    .font(AppTypography.helper)
+                    .foregroundStyle(AppColors.secondaryText)
+            }
+            ForEach(state.customHotkeys) { binding in
+                hotkeyRow(binding)
+            }
+            if let error {
+                StatusBanner(title: error, level: .warning)
             }
         }
-        if let error {
-            StatusBanner(title: error, level: .warning)
+    }
+
+    private func hotkeyRow(_ binding: ShortcutBinding) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            actionPicker(binding)
+            recorder(binding)
+            deleteButton(binding)
+        }
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.vertical, AppSpacing.xs)
+        .background {
+            RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous)
+                .fill(AppColors.controlFill)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: AppSpacing.controlCorner, style: .continuous)
+                .strokeBorder(AppColors.subtleStroke, lineWidth: 1)
         }
     }
 
@@ -116,7 +140,9 @@ struct KeyboardShortcutsCard: View {
             ForEach(ShortcutAction.allCases) { Text($0.label).tag($0) }
         }
         .labelsHidden()
-        .frame(maxWidth: .infinity)
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func recorder(_ binding: ShortcutBinding) -> some View {
@@ -129,13 +155,16 @@ struct KeyboardShortcutsCard: View {
                 return error.localizedDescription
             }
         }
+        .frame(maxWidth: 180, alignment: .trailing)
     }
 
     private func deleteButton(_ binding: ShortcutBinding) -> some View {
         Button(role: .destructive) { state.removeCustomHotkey(id: binding.id) } label: {
             Image(systemName: "trash")
+                .foregroundStyle(AppColors.secondaryText)
         }
-        .appButton()
+        .buttonStyle(.plain)
+        .fixedSize()
         .help("删除快捷键")
     }
 }

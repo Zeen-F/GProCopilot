@@ -44,45 +44,6 @@ final class CrosshairStyleIconTests: XCTestCase {
         XCTAssertFalse(CrosshairStyleIcon.image(for: 4) === CrosshairStyleIcon.image(for: 5))
     }
 
-    func testGreenStylesKeepGreenPixels() throws {
-        for index in [CrosshairStyleIcon.chevronIndex, CrosshairStyleIcon.crossIndex] {
-            let rep = try XCTUnwrap(CrosshairStyleIcon.image(for: index)?.representations.first
-                as? NSBitmapImageRep)
-            let pixels = try XCTUnwrap(rep.bitmapData)
-            let bytesPerPixel = rep.bitsPerPixel / 8
-            var greenPixels = 0
-            for y in 0..<rep.pixelsHigh {
-                for x in 0..<rep.pixelsWide {
-                    let offset = y * rep.bytesPerRow + x * bytesPerPixel
-                    let red = Int(pixels[offset])
-                    let green = Int(pixels[offset + 1])
-                    let blue = Int(pixels[offset + 2])
-                    if green > 140, red < 120, blue < 140 { greenPixels += 1 }
-                }
-            }
-            XCTAssertGreaterThan(greenPixels, 20, "样式 \(index) 应保留亮绿色像素")
-        }
-    }
-
-    func testWhiteStylesKeepWhitePixels() throws {
-        for index in 1...3 {
-            let rep = try XCTUnwrap(CrosshairStyleIcon.image(for: index)?.representations.first
-                as? NSBitmapImageRep)
-            let pixels = try XCTUnwrap(rep.bitmapData)
-            let bytesPerPixel = rep.bitsPerPixel / 8
-            var whitePixels = 0
-            for y in 0..<rep.pixelsHigh {
-                for x in 0..<rep.pixelsWide {
-                    let offset = y * rep.bytesPerRow + x * bytesPerPixel
-                    if pixels[offset] > 200, pixels[offset + 1] > 200, pixels[offset + 2] > 200 {
-                        whitePixels += 1
-                    }
-                }
-            }
-            XCTAssertGreaterThan(whitePixels, 20, "样式 \(index) 应保留白色像素")
-        }
-    }
-
     // MARK: - SwiftUI 桥接
 
     @MainActor

@@ -244,10 +244,14 @@ final class AudioExpansionTests: XCTestCase {
         let (pipeline, session) = await makePipeline()
         for index in 0..<SoundEffectState.eqBandCount {
             try await pipeline.setEqualizerBand(index: index, value: index + 1,
-                                                debounceMs: 120)
+                                                debounceMs: 80)
         }
-        try await Task.sleep(nanoseconds: 500_000_000)
-        let batches = await session.eqBatches
+        let deadline = Date().addingTimeInterval(2)
+        var batches = await session.eqBatches
+        while batches.isEmpty && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            batches = await session.eqBatches
+        }
         XCTAssertEqual(batches.count, 1)
         XCTAssertEqual(batches.first, [1, 2, 3, 4, 5])
         let snapshot = await pipeline.snapshot
@@ -476,10 +480,16 @@ final class AudioExpansionTests: XCTestCase {
         XCTAssertEqual(after, before)
     }
 
-    func testPictureModeSchedulesDelayedRefresh() async throws {        let (pipeline, session) = await makePipeline()
+    func testPictureModeSchedulesDelayedRefresh() async throws {
+        let (pipeline, session) = await makePipeline()
+        await pipeline.configurePictureRefreshDelay(20_000_000)
         try await pipeline.setPictureMode(9)
-        try await Task.sleep(nanoseconds: 1_300_000_000)
-        let reads = await session.settingsReads
+        let deadline = Date().addingTimeInterval(2)
+        var reads = await session.settingsReads
+        while !reads.contains(where: { $0.contains("picture_mode") }), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            reads = await session.settingsReads
+        }
         XCTAssertFalse(reads.isEmpty)
         XCTAssertTrue(reads.contains { $0.contains("picture_mode") })
     }

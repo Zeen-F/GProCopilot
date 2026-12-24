@@ -27,8 +27,24 @@ struct AdbConnectRetryResult: Equatable, Sendable {
     let lastState: String
 }
 
-private final class ProcessOutputBuffer: @unchecked Sendable {
+private final class AdbTimeoutFlag: @unchecked Sendable {
     private let lock = NSLock()
+    private var value = false
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private final class ProcessOutputBuffer: @unchecked Sendable {    private let lock = NSLock()
     private var stdoutData = Data()
     private var stderrData = Data()
 
@@ -50,6 +66,12 @@ private final class ProcessOutputBuffer: @unchecked Sendable {
         return (String(data: stdoutData, encoding: .utf8) ?? "")
             + (String(data: stderrData, encoding: .utf8) ?? "")
     }
+
+    var stderrOutput: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: stderrData, encoding: .utf8) ?? ""
+    }
 }
 
 /// 精简的 ADB 首次配置与发现工具。
@@ -60,11 +82,25 @@ final class AdbProvisioner {
     struct ProcessResult {
         let output: String
         let exitCode: Int32
+        let stderr: String
+        let timedOut: Bool
+        let elapsed: TimeInterval
+
+        init(output: String, exitCode: Int32, stderr: String = "",
+             timedOut: Bool = false, elapsed: TimeInterval = 0) {
+            self.output = output
+            self.exitCode = exitCode
+            self.stderr = stderr
+            self.timedOut = timedOut
+            self.elapsed = elapsed
+        }
     }
 
     let adbPath: String
     /// 独立于默认 5037 的 adb server 端口，避免与用户终端的 adb 互相干扰。
     let serverPort: String
+    /// 可选日志闭包；失败/超时时记录命令名、退出码、耗时与脱敏 stderr 摘要。
+    let onLog: ((LogLevel, String) -> Void)?
 
     private let channelLock = NSRecursiveLock()
     private let processLock = NSLock()
@@ -76,19 +112,24 @@ final class AdbProvisioner {
     private let now: () -> Date
     private let agentApkPathProvider: () -> String?
     private let commandRunner: (([String], TimeInterval) -> ProcessResult)?
+    private let deviceStateTimeout: TimeInterval
 
     init(adbPath: String = AdbProvisioner.locateAdb(),
          serverPort: String = "5038",
          sleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
          now: @escaping () -> Date = Date.init,
          agentApkPathProvider: @escaping () -> String? = AdbProvisioner.agentApkPath,
-         commandRunner: (([String], TimeInterval) -> ProcessResult)? = nil) {
+         onLog: ((LogLevel, String) -> Void)? = nil,
+         commandRunner: (([String], TimeInterval) -> ProcessResult)? = nil,
+         deviceStateTimeout: TimeInterval = 3) {
         self.adbPath = adbPath
         self.serverPort = serverPort
         self.sleeper = sleeper
         self.now = now
         self.agentApkPathProvider = agentApkPathProvider
+        self.onLog = onLog
         self.commandRunner = commandRunner
+        self.deviceStateTimeout = deviceStateTimeout
     }
 
     // MARK: - 资源定位
@@ -440,9 +481,8 @@ final class AdbProvisioner {
             ], timeout: 20)
             guard let deviceId = Self.parsePairingResult(broadcast.output) else {
                 cleanupRemote()
-                let detail = broadcast.output
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(200)
+                let detail = LogRedactor.summary(broadcast.output, maxLength: 200)
+                    .trimmingCharacters(in: .whitespaces)
                 return .failure(MonitorConnectionError(
                     detail.isEmpty ? "显示器未确认配对" : "显示器未确认配对：\(detail)"))
             }
@@ -506,8 +546,10 @@ final class AdbProvisioner {
                 // force-stop 会把包留在 Android stopped 状态；卸载失败时尽量重启，
                 // 否则用户只能重新走完整的 ADB 配置流程才能恢复连接。
                 _ = startAgentForegroundService(package: package, target: target)
+                let safeOutput = LogRedactor.summary(uninstall.output, maxLength: 200)
+                    .trimmingCharacters(in: .whitespaces)
                 return .failure(MonitorConnectionError(
-                    output.isEmpty ? "卸载显示器端 Agent 失败" : "卸载显示器端 Agent 失败：\(output.prefix(200))"))
+                    safeOutput.isEmpty ? "卸载显示器端 Agent 失败" : "卸载显示器端 Agent 失败：\(safeOutput)"))
             }
 
             // 卸载通常已清理外部数据目录；这里兜底删除配对文件与残留 APK。
@@ -522,7 +564,7 @@ final class AdbProvisioner {
     func deviceState(host: String) -> String {
         let target = Self.serial(forHost: host)
         guard !target.isEmpty else { return "unknown" }
-        return run(["-s", target, "get-state"], timeout: 3)
+        return run(["-s", target, "get-state"], timeout: deviceStateTimeout)
             .output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -752,6 +794,10 @@ final class AdbProvisioner {
         _ = shell("pm grant \(package) android.permission.WRITE_SECURE_SETTINGS", target: target)
         _ = shell("pm grant \(package) android.permission.POST_NOTIFICATIONS", target: target)
         _ = shell("cmd deviceidle whitelist +\(package)", target: target)
+        // 显式后台运行豁免：部分低版本固件可能不支持这两个 AppOp，
+        // shell() 失败只记录 warn 日志，不阻断整体配置/升级流程。
+        _ = shell("cmd appops set \(package) RUN_IN_BACKGROUND allow", target: target)
+        _ = shell("cmd appops set \(package) RUN_ANY_IN_BACKGROUND allow", target: target)
         return agentPermissionStatus(package: package, target: target)
     }
 
@@ -851,7 +897,16 @@ final class AdbProvisioner {
         defer { channelLock.unlock() }
 
         if let commandRunner {
-            return commandRunner(args, timeout)
+            let startedAt = now()
+            var result = commandRunner(args, timeout)
+            if result.elapsed <= 0 {
+                result = ProcessResult(
+                    output: result.output, exitCode: result.exitCode, stderr: result.stderr,
+                    timedOut: result.timedOut,
+                    elapsed: max(0, now().timeIntervalSince(startedAt)))
+            }
+            logFailureIfNeeded(args: args, result: result)
+            return result
         }
 
         processLock.lock()
@@ -861,6 +916,7 @@ final class AdbProvisioner {
             return ProcessResult(output: "应用正在退出", exitCode: -1)
         }
 
+        let startedAt = now()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: adbPath)
         process.arguments = args
@@ -909,14 +965,19 @@ final class AdbProvisioner {
 
         // 超时定时器与 terminationHandler 都通过信号唤醒等待，直接以进程退出为完成条件，
         // 不依赖 stdout/stderr 管道 EOF。
+        let timeoutFlag = AdbTimeoutFlag()
         let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
         let millis = max(0, Int((timeout * 1000).rounded()))
         timeoutTimer.schedule(deadline: .now() + .milliseconds(millis))
-        timeoutTimer.setEventHandler { exitSemaphore.signal() }
+        timeoutTimer.setEventHandler {
+            timeoutFlag.set()
+            exitSemaphore.signal()
+        }
         timeoutTimer.resume()
         exitSemaphore.wait()
         timeoutTimer.cancel()
 
+        let timedOut = timeoutFlag.isSet && process.isRunning
         if process.isRunning {
             process.terminate()
             let graceDeadline = Date().addingTimeInterval(0.25)
@@ -935,7 +996,41 @@ final class AdbProvisioner {
         } else {
             closePipeReadHandles(stdout, stderr)
         }
-        return ProcessResult(output: outputBuffer.output, exitCode: process.terminationStatus)
+        let result = ProcessResult(
+            output: outputBuffer.output,
+            exitCode: process.terminationStatus,
+            stderr: outputBuffer.stderrOutput,
+            timedOut: timedOut,
+            elapsed: max(0, now().timeIntervalSince(startedAt)))
+        logFailureIfNeeded(args: args, result: result)
+        return result
+    }
+
+    private func logFailureIfNeeded(args: [String], result: ProcessResult) {
+        guard result.timedOut || result.exitCode != 0, let onLog else { return }
+        let command = Self.commandName(from: args)
+        let summaryText = result.stderr.isEmpty ? result.output : result.stderr
+        let summary = LogRedactor.summary(summaryText, maxLength: 200)
+        let elapsedMs = max(0, Int((result.elapsed * 1000).rounded()))
+        onLog(.warn,
+              "ADB 命令失败 command=\(command) exitCode=\(result.exitCode) timedOut=\(result.timedOut) elapsedMs=\(elapsedMs) stderr=\(summary)")
+    }
+
+    private static func commandName(from args: [String]) -> String {
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            if arg == "-s" || arg == "-d" || arg == "-e" {
+                index += (arg == "-s" ? 2 : 1)
+                continue
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            return arg
+        }
+        return "adb"
     }
 
     private func startPipeReader(_ handle: FileHandle,
