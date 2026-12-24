@@ -336,7 +336,7 @@ final class AppState: ObservableObject {
                         guard let window = notification.object as? NSWindow, window.canBecomeMain else { return }
                     }
                     self.refreshMediaKeyPermissionStatus()
-                    if self.localCable != nil { self.connection.readCableValues() }
+                    if !self.isConnected { self.connection.refreshAttachmentState() }
                     self.refreshSystemHDRState()
                     self.logger.log(.info, module: "App", "应用或主窗口激活，刷新活跃页面")
                     self.refreshActivePage()

@@ -17,6 +17,9 @@ struct AppSidebar: View {
                     .padding(.top, 10)
                     .padding(.bottom, 14)
 
+                CableDisplayPicker()
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
                         if state.localCable != nil {

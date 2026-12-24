@@ -136,7 +136,7 @@ enum KeyCodeCatalog {
     }
 }
 
-/// Temporary shortcuts owned only while the local XMI3007 is available.
+/// Temporary shortcuts owned only while the selected display has readable DDC levels.
 struct CableKey {
     let id = UUID()
     let parameter: CableParameter

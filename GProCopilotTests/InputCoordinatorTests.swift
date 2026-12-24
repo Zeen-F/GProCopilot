@@ -112,6 +112,23 @@ final class InputCoordinatorTests: XCTestCase {
         XCTAssertEqual(InputCoordinator(pipeline: pipeline, defaults: d).customHotkeys, [edited])
     }
 
+    func testWiredBrightnessKeysIgnoreSavedAgentFollowUntilDisconnect() {
+        let d = defaults()
+        d.set(true, forKey: AppPreferenceKey.mediaBrightness)
+        let pipeline = ControlPipeline(session: RecordingMonitorSession())
+        let coord = InputCoordinator(pipeline: pipeline, defaults: d, permissionStatusProvider: {
+            MediaKeyPermissionStatus(axTrusted: false, listenEventAccess: false,
+                                     postEventAccess: false, canCreateEventTap: false)
+        })
+        coord.isBrightnessSyncActiveProvider = { true }
+        XCTAssertFalse(coord.requiresMediaKeyPermission)
+        coord.cableBrightnessDisplay = { 42 }
+        XCTAssertTrue(coord.requiresMediaKeyPermission)
+        coord.cableBrightnessDisplay = { nil }
+        XCTAssertFalse(coord.requiresMediaKeyPermission)
+        XCTAssertTrue(coord.mediaBrightnessKeysEnabled)
+    }
+
     func testMediaKeySwitchesPersistIndependentlyAndDropLegacySettings() {
         let d = defaults()
         let pipeline = ControlPipeline(session: RecordingMonitorSession())

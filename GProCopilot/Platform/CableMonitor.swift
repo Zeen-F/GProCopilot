@@ -12,48 +12,94 @@ struct CableMonitor: Equatable, Sendable {
     let uuid: String?
     let displayID: CGDirectDisplayID
 
-    static func attached(_ result: MonitorEDIDReadResult) -> CableMonitor? {
-        guard let identity = result.identity, let identifier = identity.identifier,
-              identifier == "XMI3007" else { return nil }
+    // Keep wired identities separate from MonitorEDIDReader's Agent-specific filter.
+    static func online() -> [CableMonitor] {
+        let snapshots = DisplayLuminanceReader.snapshots().compactMap { snapshot -> MonitorEDIDIdentity? in
+            guard !DisplayLuminanceReader.supportsBacklightControl(snapshot.attributes) else { return nil }
+            return MonitorEDIDIdentity.parse(attributes: snapshot.attributes, displayUUID: snapshot.edidUUID,
+                                             rawEDID: snapshot.rawEDID)
+        }
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
-        let matched = ids.prefix(Int(count)).filter {
-            CGDisplayIsBuiltin($0) == 0 && CGDisplayVendorNumber($0) == 0x61A9
-                && CGDisplayModelNumber($0) == 0x3007
-        }
-        guard matched.count == 1, let id = matched.first else { return nil }
-        var resolution: String?
-        var refreshRate: String?
-        if let m = CGDisplayCopyDisplayMode(id) {
-            resolution = "\(m.pixelWidth) × \(m.pixelHeight)"
-            if m.refreshRate > 0 {
-                let hz = m.refreshRate.formatted(.number.precision(.fractionLength(0...2)))
-                refreshRate = "\(hz) Hz"
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
+              count < ids.count else { return [] }
+        let external = ids.prefix(Int(count)).compactMap { id -> CableMonitor? in
+            guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsOnline(id) != 0,
+                  let code = pnp(vendor: CGDisplayVendorNumber(id), product: CGDisplayModelNumber(id)) else { return nil }
+            guard let identity = uniqueIdentity(for: code, in: snapshots) else { return nil }
+            let mode = CGDisplayCopyDisplayMode(id)
+            let resolution = mode.map { "\($0.pixelWidth) × \($0.pixelHeight)" }
+            let rate = mode.flatMap { mode -> String? in
+                guard mode.refreshRate > 0 else { return nil }
+                return mode.refreshRate.formatted(.number.precision(.fractionLength(0...2))) + " Hz"
             }
+            var name = identity.productName.flatMap { $0.isEmpty ? nil : $0 } ?? code
+            if code == "SKG2786", name == "H27T22S-3" { name = "KTC " + name }
+            return CableMonitor(identifier: code, name: name, resolution: resolution, refreshRate: rate,
+                                uuid: identity.edidUUID, displayID: id)
         }
-        let name = identity.productName.flatMap { $0.isEmpty ? nil : $0 } ?? "Mi Monitor"
-        return CableMonitor(identifier: identifier, name: name, resolution: resolution,
-                            refreshRate: refreshRate, uuid: identity.edidUUID, displayID: id)
+        return uniqueDisplays(external)
+    }
+
+    /// Resolve each external screen against all snapshots, independently of Agent discovery order.
+    static func uniqueIdentity(for code: String, in snapshots: [MonitorEDIDIdentity]) -> MonitorEDIDIdentity? {
+        let matching = snapshots.filter { $0.identifier == code }
+        return matching.count == 1 ? matching.first : nil
+    }
+
+    static func pnp(vendor: UInt32, product: UInt32) -> String? {
+        guard vendor > 0, vendor < 0x8000, product <= 0xffff else { return nil }
+        let digits = [10, 5, 0].map { UInt8((vendor >> $0) & 31) }
+        guard digits.allSatisfy({ (1...26).contains($0) }) else { return nil }
+        return MonitorModelRegistry.edidIdentifier(
+            manufacturer: String(decoding: digits.map { $0 + 64 }, as: UTF8.self), productID: Int(product))
+    }
+
+    /// A DCP channel may not have a unique serial number. Never guess between identical displays.
+    static func uniqueDisplays(_ candidates: [CableMonitor]) -> [CableMonitor] {
+        let groups = Dictionary(grouping: candidates, by: \.identifier)
+        return candidates.filter { groups[$0.identifier]?.count == 1 }
+    }
+
+    static func choose(_ candidates: [CableMonitor], keeping previous: CableMonitor?,
+                       main: CGDirectDisplayID) -> CableMonitor? {
+        if let previous, let current = candidates.first(where: {
+            $0.displayID == previous.displayID && $0.identifier == previous.identifier && $0.uuid == previous.uuid
+        }) { return current }
+        return candidates.first { $0.displayID == main } ?? candidates.first
     }
 }
 
 enum CableColor: Int, CaseIterable, Sendable {
-    case warm = 0x04, standard = 0x05, cool = 0x08, custom = 0x0B
+    case srgb = 1, native, k4000, warm, standard, k7500, k8200, cool, k10000, k11500, custom, custom2
+
+    var isCustom: Bool { self == .custom || self == .custom2 }
     var title: String {
         switch self {
+        case .srgb: return "sRGB"
+        case .native: return "原生"
+        case .k4000: return "4000 K"
         case .warm: return "暖色"
         case .standard: return "标准"
+        case .k7500: return "7500 K"
+        case .k8200: return "8200 K"
         case .cool: return "冷色"
+        case .k10000: return "10000 K"
+        case .k11500: return "11500 K"
         case .custom: return "自定义"
+        case .custom2: return "自定义 2"
         }
     }
 }
 
 enum CableInput: Int, CaseIterable, Sendable {
-    case dp1 = 0x0F, dp2 = 0x10, hdmi1 = 0x11, hdmi2 = 0x12
+    case vga1 = 1, vga2, dvi1, dvi2, dp1 = 0x0F, dp2, hdmi1, hdmi2
     var title: String {
         switch self {
+        case .vga1: return "VGA 1"
+        case .vga2: return "VGA 2"
+        case .dvi1: return "DVI 1"
+        case .dvi2: return "DVI 2"
         case .dp1: return "DisplayPort 1"
         case .dp2: return "DisplayPort 2"
         case .hdmi1: return "HDMI 1"
@@ -62,59 +108,116 @@ enum CableInput: Int, CaseIterable, Sendable {
     }
 }
 
-/// Accept only known choices explicitly advertised by this display's VCP table.
+/// Only trust a complete, balanced VCP section. Unknown features are never turned into writes.
 struct CableOptions: Sendable {
-    var colors: [CableColor] = []
-    var inputs: [CableInput] = []
+    private(set) var features = Set<UInt8>()
+    private(set) var colors: [CableColor] = []
+    private(set) var inputs: [CableInput] = []
+    private(set) var pictureModes: [Int] = []
 
     init(_ capabilities: String = "") {
         let text = capabilities.uppercased()
         guard let start = text.range(of: "VCP(")?.upperBound else { return }
         var rest = text[start...]
+        var table: [UInt8: [Int]] = [:]
         while let c = rest.first {
             if c.isWhitespace { rest = rest.dropFirst(); continue }
-            if c == ")" { return }
+            if c == ")" {
+                features = Set(table.keys)
+                colors = CableColor.allCases.filter { table[0x14]?.contains($0.rawValue) == true }
+                inputs = CableInput.allCases.filter { table[0x60]?.contains($0.rawValue) == true }
+                pictureModes = table[0xDC] ?? []
+                return
+            }
             let key = rest.prefix(while: { $0.isHexDigit })
-            guard key.count == 2 else { break }
+            guard key.count == 2, let code = UInt8(key, radix: 16), table[code] == nil else { return }
             rest = rest.dropFirst(2).drop(while: { $0.isWhitespace })
+            table[code] = []
             guard rest.first == "(" else { continue }
-            guard let end = rest.firstIndex(of: ")") else { break }
+            guard let end = rest.firstIndex(of: ")") else { return }
             let codes = rest[rest.index(after: rest.startIndex)..<end].split(whereSeparator: { $0.isWhitespace })
             let values = codes.compactMap { $0.count == 2 ? Int($0, radix: 16) : nil }
-            guard codes.count == values.count else { break }
-            if key == "14" { colors = CableColor.allCases.filter { values.contains($0.rawValue) } }
-            if key == "60" { inputs = CableInput.allCases.filter { values.contains($0.rawValue) } }
+            guard codes.count == values.count else { return }
+            table[code] = values
             rest = rest[rest.index(after: end)...]
         }
-        self.colors = []
-        self.inputs = []
+    }
+
+    var hasGains: Bool {
+        [CableParameter.red, .green, .blue].contains { features.contains($0.rawValue) }
+    }
+
+    func allowsProbe(_ key: CableParameter) -> Bool {
+        // Some displays answer Get VCP but have no readable capabilities string.
+        features.isEmpty ? [.brightness, .contrast, .volume].contains(key) : features.contains(key.rawValue)
+    }
+}
+
+/// DDC levels are not always 0...100. Keep the exact hardware value for stale-write checks.
+struct CableLevel: Sendable, Equatable {
+    let raw: Int
+    let maximum: Int
+
+    init?(_ raw: Int, maximum: Int) {
+        guard (1...65535).contains(maximum), (0...maximum).contains(raw) else { return nil }
+        self.raw = raw
+        self.maximum = maximum
+    }
+
+    var percent: Int { (raw * 100 + maximum / 2) / maximum }
+
+    func shortcut(from value: Int, direction: Int) -> Int {
+        let target = min(100, max(0, value + (direction > 0 ? 5 : -5)))
+        if at(target)?.percent == value { return step(from: value, direction: direction) }
+        return target
+    }
+
+    func step(from percent: Int, direction: Int) -> Int {
+        guard let base = at(percent), let next = CableLevel(base.raw + direction, maximum: maximum) else { return percent }
+        return next.percent
+    }
+
+    func at(_ percent: Int) -> CableLevel? {
+        guard (0...100).contains(percent) else { return nil }
+        return CableLevel((percent * maximum + 50) / 100, maximum: maximum)
     }
 }
 
 struct CableValues: Sendable {
-    var levels: [CableParameter: Int] = [:]
+    var readings: [CableParameter: CableLevel] = [:]
     var input: CableInput?
     var options = CableOptions()
     var measuredAt = Date()
-    var hasReadings: Bool { !levels.isEmpty || input != nil }
-    var brightness: Int? { levels[.brightness] }
-    var contrast: Int? { levels[.contrast] }
-    var volume: Int? { levels[.volume] }
+    var pictureMode: Int?
+    var hasReadings: Bool { !readings.isEmpty || input != nil || pictureMode != nil }
+    var brightness: Int? { self[.brightness] }
+    var contrast: Int? { self[.contrast] }
+    var volume: Int? { self[.volume] }
     var source: String? { input?.title }
-    var color: CableColor? { levels[.preset].flatMap(CableColor.init) }
+    var color: CableColor? { self[.preset].flatMap(CableColor.init) }
+    var quick: [CableParameter] { [CableParameter.brightness, .contrast, .volume].filter { self[$0] != nil } }
+    var gains: [CableParameter] { [CableParameter.red, .green, .blue].filter { self[$0] != nil } }
+    var colorChoices: [CableColor] {
+        guard let color, options.colors.contains(color) else { return [] }
+        return options.colors
+    }
+    var inputChoices: [CableInput] {
+        guard let input, options.inputs.contains(input) else { return [] }
+        return options.inputs
+    }
+    var hasDisplayControls: Bool {
+        brightness != nil || contrast != nil || color != nil || input != nil || pictureMode != nil
+    }
 
     subscript(_ key: CableParameter) -> Int? {
-        get { levels[key] }
-        set { levels[key] = newValue }
+        key == .preset ? readings[key]?.raw : readings[key]?.percent
     }
 
     func allows(_ key: CableParameter, target: Int) -> Bool {
-        guard let current = self[key], key.request(target) != nil else { return false }
-        if key == .preset {
-            return options.colors.contains { $0.rawValue == current } &&
-                options.colors.contains { $0.rawValue == target }
-        }
-        return !key.isGain || color == .custom
+        guard let current = readings[key], key.request(target, scale: current) != nil,
+              options.allowsProbe(key) else { return false }
+        if key == .preset { return colorChoices.contains { $0.rawValue == target } }
+        return !key.isGain || (color?.isCustom == true && !colorChoices.isEmpty)
     }
 }
 
@@ -157,14 +260,16 @@ enum CableParameter: UInt8, Sendable, CaseIterable {
 
     var isGain: Bool { self == .red || self == .green || self == .blue }
 
-    func request(_ target: Int) -> [UInt8]? {
+    func request(_ target: Int, scale: CableLevel? = nil) -> [UInt8]? {
         guard self == .preset ? CableColor(rawValue: target) != nil : (0...100).contains(target) else { return nil }
-        return setPacket(code: rawValue, value: UInt8(target))
+        let raw = self == .preset ? target : (scale?.at(target)?.raw ?? target)
+        guard self != .volume || raw != 0xFF else { return nil }
+        return setPacket(code: rawValue, value: UInt16(raw))
     }
 }
 
-private func setPacket(code: UInt8, value: UInt8) -> [UInt8] {
-    var bytes: [UInt8] = [0x84, 0x03, code, 0, value]
+private func setPacket(code: UInt8, value: UInt16) -> [UInt8] {
+    var bytes: [UInt8] = [0x84, 0x03, code, UInt8(value >> 8), UInt8(value & 255)]
     bytes.append(bytes.reduce(UInt8(0x6E ^ 0x51), ^))
     return bytes
 }
@@ -210,11 +315,11 @@ actor CableReader {
     private func get(_ code: UInt8, _ av: CFTypeRef) -> (value: Int, max: Int)? {
         var request: [UInt8] = [0x82, 0x01, code]
         request.append(request.reduce(UInt8(0x6E ^ 0x51), ^))
-        retry: for attempt in 0..<3 {
+        retry: for attempt in 0..<4 {
             guard !Task.isCancelled else { return nil }
             usleep(55_000)
             // On this DisplayPort link the first inquiry often returns the DDC null message.
-            for _ in 0..<2 {
+            for _ in 0..<(attempt == 2 ? 1 : 2) {
                 guard !Task.isCancelled else { return nil }
                 let result = request.withUnsafeBytes { data in
                     sendDisplayQuery(av, 0x37, 0x51, data.baseAddress!, 4)
@@ -227,7 +332,11 @@ actor CableReader {
             let result = reply.withUnsafeMutableBytes { data in
                 readDisplayReply(av, 0x37, 0, data.baseAddress!, 11)
             }
-            if result == 0, let v = Self.decode(reply, expected: code) { return v }
+            if result == 0 {
+                if let v = Self.decode(reply, expected: code) { return v }
+                if reply[0] == 0x6E, reply[1] == 0x88, reply[2] == 2, reply[3] == 1,
+                   reply[4] == code, reply.reduce(UInt8(0x50), ^) == 0 { return nil }
+            }
         }
         return nil
     }
@@ -244,8 +353,10 @@ actor CableReader {
     private func readChunk(_ av: CFTypeRef, offset: Int) -> [UInt8]? {
         var request: [UInt8] = [0x83, 0xF3, UInt8(offset >> 8), UInt8(offset & 255)]
         request.append(request.reduce(UInt8(0x6E ^ 0x51), ^))
-        for _ in 0..<3 {
-            guard sendPair(request, av) else { continue }
+        for attempt in 0..<5 {
+            guard !Task.isCancelled else { return nil }
+            if attempt > 2 { usleep(120_000) }
+            guard sendFrames(request, av, count: attempt == 2 ? 1 : 2) else { continue }
             usleep(55_000)
             var reply = [UInt8](repeating: 0, count: 38)
             let result = reply.withUnsafeMutableBytes { data in
@@ -264,10 +375,10 @@ actor CableReader {
         for _ in 0..<32 {
             guard let chunk = readChunk(av, offset: bytes.count) else { break }
             bytes += chunk.prefix(while: { $0 != 0 })
-            if chunk.isEmpty || chunk.contains(0) || bytes.last == 41 && bytes.suffix(2) == [41, 41] {
+            if chunk.isEmpty || chunk.contains(0) || bytes.last == 41 && bytes.filter({ $0 == 40 }).count == bytes.filter({ $0 == 41 }).count {
                 guard let text = String(bytes: bytes, encoding: .ascii) else { break }
                 let result = CableOptions(text)
-                if !result.colors.isEmpty || !result.inputs.isEmpty {
+                if !result.features.isEmpty {
                     cached = (monitor, Date(), result)
                     return result
                 }
@@ -277,11 +388,11 @@ actor CableReader {
         return CableOptions()
     }
 
-    private func sendPair(_ packet: [UInt8], _ av: CFTypeRef) -> Bool {
+    private func sendFrames(_ packet: [UInt8], _ av: CFTypeRef, count: Int = 2) -> Bool {
         // The DP bridge needs a duplicate frame, just as for Get VCP.
         guard !Task.isCancelled else { return false }
         usleep(50_000)
-        for _ in 0..<2 {
+        for _ in 0..<count {
             guard !Task.isCancelled else { return false }
             let status = packet.withUnsafeBytes { data in
                 sendDisplayQuery(av, 0x37, 0x51, data.baseAddress!, UInt32(data.count))
@@ -292,34 +403,43 @@ actor CableReader {
         return true
     }
 
-    private func read(_ key: CableParameter, _ av: CFTypeRef) -> Int? {
+    private func read(_ key: CableParameter, _ av: CFTypeRef) -> CableLevel? {
         guard let reply = get(key.rawValue, av) else { return nil }
-        if key == .preset { return CableColor(rawValue: reply.value)?.rawValue }
-        guard reply.max == 100, reply.value <= 100 else { return nil }
-        return reply.value
+        if key == .preset {
+            // Non-continuous features sometimes report the number of choices as their maximum.
+            guard CableColor(rawValue: reply.value) != nil else { return nil }
+            return CableLevel(reply.value, maximum: 255)
+        }
+        // 0xFF can mean "fixed volume" on MCCS monitors.
+        if key == .volume && (reply.value == 0xFF || reply.max == 0xFF) { return nil }
+        return CableLevel(reply.value, maximum: reply.max)
     }
 
     private func attached(_ monitor: CableMonitor) -> Bool {
-        !Task.isCancelled && monitor.identifier == "XMI3007" &&
-            CableMonitor.attached(MonitorEDIDReader.readCurrentMonitor()) == monitor
+        !Task.isCancelled && CableMonitor.online().contains(monitor)
     }
 
-    func change(_ parameter: CableParameter, to target: Int, expected: Int,
-                on monitor: CableMonitor) -> Int? {
-        guard let bytes = parameter.request(target) else { return nil }
-        // Reopen and compare again on a null reply. A successful write is never repeated.
+    func change(_ parameter: CableParameter, to target: Int, expected: CableLevel,
+                preset: CableColor? = nil, on monitor: CableMonitor) -> CableLevel? {
+        guard let bytes = parameter.request(target, scale: expected) else { return nil }
         for attempt in 0..<2 {
             if attempt > 0 { usleep(160_000) }
             guard attached(monitor), let av = matchingChannel(monitor) else { return nil }
+            let allowed = options(monitor, av)
+            guard allowed.allowsProbe(parameter) else { return nil }
             if parameter == .preset {
-                let colors = options(monitor, av).colors.map(\.rawValue)
-                guard colors.contains(expected), colors.contains(target) else { return nil }
+                let colors = allowed.colors.map(\.rawValue)
+                guard colors.contains(expected.raw), colors.contains(target) else { return nil }
             }
-            if parameter.isGain, read(.preset, av) != CableColor.custom.rawValue { return nil }
+            if parameter.isGain {
+                guard let preset, preset.isCustom, allowed.colors.contains(preset),
+                      read(.preset, av)?.raw == preset.rawValue else { return nil }
+            }
             guard let start = read(parameter, av) else { continue }
-            guard start == expected, start != target else { return start }
+            guard start == expected, parameter == .preset ? start.raw != target : start.percent != target
+            else { return start }
             guard attached(monitor) else { return nil }
-            let sent = sendPair(bytes, av)
+            let sent = sendFrames(bytes, av)
             usleep(parameter == .preset ? 220_000 : 50_000)
             guard let result = read(parameter, av) else { continue }
             if result != start || attempt > 0 || !sent { return result }
@@ -333,26 +453,45 @@ actor CableReader {
         let supported = options(monitor, av).inputs
         guard supported.contains(target), supported.contains(expected),
               get(0x60, av)?.value == expected.rawValue, attached(monitor) else { return .unavailable }
-        let packet = setPacket(code: 0x60, value: UInt8(target.rawValue))
-        guard sendPair(packet, av) else { return .unverified }
+        let packet = setPacket(code: 0x60, value: UInt16(target.rawValue))
+        guard sendFrames(packet, av) else { return .unverified }
         usleep(500_000)
         guard attached(monitor), get(0x60, av)?.value == target.rawValue else { return .unverified }
         return .confirmed
     }
 
-    func measure(_ monitor: CableMonitor) -> CableValues {
-        guard attached(monitor), let av = matchingChannel(monitor) else { return CableValues() }
+    func measure(_ monitor: CableMonitor, refreshOptions: Bool = false) -> CableValues {
+        if refreshOptions { cached = nil }
+        // A mode change can briefly detach the DCP proxy. Retry reads only, never replay a user action.
+        for pass in 0..<2 {
+            guard !Task.isCancelled else { break }
+            if pass > 0 { usleep(250_000) }
+            guard attached(monitor), let av = matchingChannel(monitor) else { continue }
+            let values = readValues(monitor, av)
+            if values.hasReadings || pass > 0 { return values }
+        }
+        return CableValues()
+    }
+
+    private func readValues(_ monitor: CableMonitor, _ av: CFTypeRef) -> CableValues {
         var values = CableValues()
-        for key in [CableParameter.brightness, .contrast, .volume, .preset] {
-            values[key] = read(key, av) ?? read(key, av)
+        let capabilities = options(monitor, av)
+        values.options = capabilities
+        for key in [CableParameter.brightness, .contrast, .volume, .preset] where capabilities.allowsProbe(key) {
+            guard !Task.isCancelled else { return CableValues() }
+            values.readings[key] = read(key, av) ?? read(key, av)
         }
-        if values.color == .custom {
-            for key in [CableParameter.red, .green, .blue] { values[key] = read(key, av) }
+        if values.color?.isCustom == true, !values.colorChoices.isEmpty {
+            for key in [CableParameter.red, .green, .blue] where capabilities.allowsProbe(key) {
+                values.readings[key] = read(key, av)
+            }
         }
-        if let source = get(0x60, av) ?? get(0x60, av) {
+        if capabilities.features.contains(0x60), let source = get(0x60, av) ?? get(0x60, av) {
             values.input = CableInput(rawValue: source.value)
         }
-        values.options = options(monitor, av)
+        if capabilities.features.contains(0xDC) {
+            values.pictureMode = (get(0xDC, av) ?? get(0xDC, av))?.value
+        }
         values.measuredAt = Date()
         return values
     }

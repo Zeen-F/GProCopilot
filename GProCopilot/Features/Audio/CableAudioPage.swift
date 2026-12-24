@@ -7,12 +7,18 @@ struct CableAudioPage: View {
     @State private var settingsUnavailable = false
 
     private var volumeSymbol: String {
-        switch state.connection.cableValue(.volume) ?? 0 {
+        guard let volume = state.connection.cableValue(.volume) else { return "speaker.slash" }
+        switch volume {
         case 0: return "speaker.fill"
         case 1...33: return "speaker.wave.1.fill"
         case 34...66: return "speaker.wave.2.fill"
         default: return "speaker.wave.3.fill"
         }
+    }
+
+    private func explanation(_ value: String) -> some View {
+        Text(value).font(AppTypography.cardSubtitle).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     var body: some View {
@@ -33,10 +39,16 @@ struct CableAudioPage: View {
                         }
                         Spacer()
                     }
-                    CableAdjustment(key: .volume)
-                    Text("只调节显示器的音量。使用显示器耳机接口前，建议先调低音量。")
-                        .font(AppTypography.cardSubtitle).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let values = state.connection.cableValues {
+                        if values.volume != nil {
+                            CableAdjustment(key: .volume)
+                            explanation("只调节显示器的音量。使用显示器耳机接口前，建议先调低音量。")
+                        } else if !values.options.features.isEmpty && !values.options.allowsProbe(.volume) {
+                            explanation("这台显示器未提供 DDC/CI 音量控制。请在 Mac 或音响上调节音量。")
+                        } else {
+                            explanation("暂未读到显示器音量，可刷新重试或在 Mac 上调节。")
+                        }
+                    }
                 }
             }
             CablePanel {

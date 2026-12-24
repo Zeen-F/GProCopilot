@@ -221,6 +221,22 @@ struct MonitorConnectionCard: View {
         }
     }
 
+    private var cableSummary: String {
+        let hdr = state.connection.cableHDR.isSupported
+        guard let values = state.connection.cableValues, values.hasReadings else {
+            return hdr ? "可切换系统 HDR。尚未获取 DDC/CI 读数，请检查显示器设置后刷新。"
+                       : "尚未获取可用的 DDC/CI 读数，请检查显示器设置后刷新。"
+        }
+        var items = values.quick.map(\.title)
+        if values.colorChoices.count > 1 { items.append("色温") }
+        if !values.gains.isEmpty { items.append("RGB 增益") }
+        if values.inputChoices.count > 1 { items.append("输入源") }
+        if hdr { items.append("系统 HDR") }
+        var text = items.isEmpty ? "当前仅可查看显示器状态。" : "可调节" + items.joined(separator: "、") + "。"
+        if values.pictureMode != nil { text += "画面模式仅供查看。" }
+        return text + "若多台同型号显示器无法区分，应用会暂停控制这些设备。"
+    }
+
     private func cableInformation(_ monitor: CableMonitor) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             SettingsRow(title: "显示器", systemImage: "display") { value(monitor.name) }
@@ -233,7 +249,7 @@ struct MonitorConnectionCard: View {
             }
             CardDivider()
             DisclosureGroup("有线控制范围") {
-                Text("通过 DDC/CI 调节亮度、对比度、色温、RGB 增益和音量，也可以切换输入源。这台显示器未提供游戏和氛围灯的有线控制，游戏选项可用显示器按键调节。原版自动化功能需连接兼容的显示器端服务。")
+                Text(cableSummary)
                     .font(AppTypography.cardSubtitle)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

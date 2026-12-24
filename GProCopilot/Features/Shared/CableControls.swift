@@ -196,10 +196,13 @@ struct CableAdjustment: View {
     }
 
     private func step(_ delta: Int, current: Int) -> some View {
-        let label = key.title + (delta > 0 ? "增加 1%" : "降低 1%")
+        let precise = (state.connection.cableValues?.readings[key]?.maximum ?? 100) >= 100
+        let label = key.title + (delta > 0 ? "增加 " : "降低 ") + (precise ? "1%" : "一档")
         return Button {
-            guard let v = state.connection.cableValue(key) else { return }
-            state.connection.setCable(key, target: v + delta)
+            guard let v = state.connection.cableValue(key),
+                  let scale = state.connection.cableValues?.readings[key] else { return }
+            let target = precise ? v + delta : scale.step(from: v, direction: delta)
+            state.connection.setCable(key, target: target)
         } label: {
             Image(systemName: delta > 0 ? "plus" : "minus")
                 .font(.system(size: 11, weight: .semibold))
@@ -231,11 +234,14 @@ struct CableMenuControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            CableDisplayPicker()
             CableNotice()
-            ForEach([CableParameter.brightness, .contrast, .volume], id: \.self) { key in
-                CableAdjustment(key: key, compact: true)
+            if let values = state.connection.cableValues, !values.quick.isEmpty {
+                ForEach(values.quick, id: \.self) { key in
+                    CableAdjustment(key: key, compact: true)
+                }
+                Divider()
             }
-            Divider()
             CableRefresh(compact: true)
         }
         .onAppear { state.connection.readCableValues() }
@@ -244,7 +250,34 @@ struct CableMenuControls: View {
 
 extension CableInput {
     var shortTitle: String { title.replacingOccurrences(of: "DisplayPort", with: "DP") }
-    var port: HardwarePortShape.Kind {
-        self == .dp1 || self == .dp2 ? .displayPort : .hdmi
+    var port: HardwarePortShape.Kind? {
+        switch self {
+        case .dp1, .dp2: return .displayPort
+        case .hdmi1, .hdmi2: return .hdmi
+        default: return nil
+        }
+    }
+}
+
+struct CableDisplayPicker: View {
+    @EnvironmentObject private var state: AppState
+    var body: some View {
+        let connection = state.connection
+        if let display = state.localCable, connection.cableDisplays.count > 1 {
+            Menu {
+                ForEach(connection.cableDisplays, id: \.displayID) { candidate in
+                    Button {
+                        connection.selectCableDisplay(candidate)
+                    } label: {
+                        Label(candidate.name + " · " + candidate.identifier,
+                              systemImage: candidate == display ? "checkmark" : "display")
+                    }
+                }
+            } label: {
+                Label("切换显示器", systemImage: "rectangle.on.rectangle")
+            }
+            .disabled(connection.cableModeBusy || !connection.cableTargets.isEmpty)
+            .help("选择要控制的显示器，快捷键将作用于选中的设备")
+        }
     }
 }

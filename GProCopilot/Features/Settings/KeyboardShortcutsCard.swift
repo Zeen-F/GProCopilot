@@ -19,22 +19,32 @@ struct KeyboardShortcutsCard: View {
                 }
 
                 if state.localCable != nil {
-                    ControlToggle(title: "有线显示器全局快捷键",
-                                  subtitle: "按住 Control + Option + Command，每次调整 5%。",
-                                  systemImage: "command", isOn: $state.cableKeysEnabled)
-                    if state.cableKeysEnabled {
-                        SettingsRow(title: "亮度", systemImage: "sun.max") { Text("⌃⌥⌘ ↑ / ↓") }
-                        SettingsRow(title: "对比度", systemImage: "circle.lefthalf.filled") { Text("⌃⌥⌘ ← / →") }
-                        if !state.input.unavailableCableKeys.isEmpty {
-                            Text("未能注册的方向键  " + state.input.unavailableCableKeys.joined(separator: "  "))
-                                .font(AppTypography.cardSubtitle).foregroundStyle(AppColors.warning)
+                    if let values = state.connection.cableValues, values.brightness != nil || values.contrast != nil {
+                        ControlToggle(title: "有线显示器全局快捷键",
+                                      subtitle: "按住 Control + Option + Command，每次调整约 5%。",
+                                      systemImage: "command", isOn: $state.cableKeysEnabled)
+                        if state.cableKeysEnabled {
+                            if values.brightness != nil {
+                                SettingsRow(title: "亮度", systemImage: "sun.max") { Text("⌃⌥⌘ ↑ / ↓") }
+                            }
+                            if values.contrast != nil {
+                                SettingsRow(title: "对比度", systemImage: "circle.lefthalf.filled") { Text("⌃⌥⌘ ← / →") }
+                            }
+                            if !state.input.unavailableCableKeys.isEmpty {
+                                Text("未能注册的方向键  " + state.input.unavailableCableKeys.joined(separator: "  "))
+                                    .font(AppTypography.cardSubtitle).foregroundStyle(AppColors.warning)
+                            }
                         }
+                        if values.brightness != nil {
+                            CardDivider()
+                            ControlToggle(title: "使用 Mac 亮度键",
+                                          subtitle: "仅在指针位于所选外接屏时生效。需授予辅助功能权限。",
+                                          systemImage: "sun.max", isOn: $state.mediaBrightnessKeysEnabled)
+                        }
+                    } else {
+                        Text("读取到亮度或对比度后，可设置对应的快捷键。")
+                            .font(AppTypography.cardSubtitle).foregroundStyle(.secondary)
                     }
-                    CardDivider()
-                    ControlToggle(title: "使用 Mac 亮度键",
-                                  subtitle: "仅在指针位于外接屏时生效。需授予辅助功能权限。",
-                                  systemImage: "sun.max", isOn: $state.mediaBrightnessKeysEnabled,
-                                  isEnabled: !state.brightness.isActive)
                 } else {
                     mediaKeys
                     CardDivider()

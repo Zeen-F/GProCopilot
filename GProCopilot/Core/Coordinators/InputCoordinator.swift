@@ -48,8 +48,10 @@ final class InputCoordinator: ObservableObject {
 
     func setCableParameters(_ keys: Set<CableParameter>) {
         guard activeCableParameters != keys else { return }
+        let brightnessChanged = activeCableParameters.contains(.brightness) != keys.contains(.brightness)
         activeCableParameters = keys
         syncShortcuts()
+        if brightnessChanged && mediaBrightnessKeysEnabled { applyMediaKeyTap() }
     }
 
     private func syncShortcuts() {
@@ -89,10 +91,14 @@ final class InputCoordinator: ObservableObject {
 
     // MARK: - 权限与注册
 
+    /// 有线亮度可用时，保留 Agent 的跟随偏好，但不让它占用有线显示器的亮度键。
+    private var brightnessFollowOwnsKeys: Bool {
+        cableBrightnessDisplay?() == nil && isBrightnessSyncActiveProvider?() == true
+    }
+
     /// 是否至少开启了一项需要 `CGEventTap` 接管的媒体键功能。
     var requiresMediaKeyPermission: Bool {
-        let brightnessFollowOwnsKeys = isBrightnessSyncActiveProvider?() ?? false
-        return (mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys) || mediaVolumeKeysEnabled
+        (mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys) || mediaVolumeKeysEnabled
     }
 
     /// 媒体键接管已开启但缺少权限时展示权限横幅。
@@ -166,7 +172,6 @@ final class InputCoordinator: ObservableObject {
 
     private func applyMediaKeyTap() {
         var enabledKeys: Set<MediaKeyKind> = []
-        let brightnessFollowOwnsKeys = isBrightnessSyncActiveProvider?() ?? false
         if mediaBrightnessKeysEnabled && !brightnessFollowOwnsKeys {
             enabledKeys.insert(.brightnessUp)
             enabledKeys.insert(.brightnessDown)
@@ -216,7 +221,7 @@ final class InputCoordinator: ObservableObject {
 
     private func shouldInterceptMediaKey(_ kind: MediaKeyKind) -> Bool {
         if kind.isBrightness, let target = cableBrightnessDisplay?() {
-            guard mediaBrightnessKeysEnabled, isBrightnessSyncActiveProvider?() != true else { return false }
+            guard mediaBrightnessKeysEnabled else { return false }
             let mouse = NSEvent.mouseLocation
             return NSScreen.screens.contains { screen in
                 let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber

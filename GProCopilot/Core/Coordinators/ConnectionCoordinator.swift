@@ -88,10 +88,15 @@ final class ConnectionCoordinator: ObservableObject {
     /// 最近一次 EDID 读取结果。媒体键每次按下都要匹配设备，不能每次都枚举 IOKit。
     private var lastEDIDResult: MonitorEDIDReadResult = .unavailable
     // Wired control is independent of Agent pairing and persistent profiles.
+    private let cableDiscoveryEnabled: Bool
+    @Published private(set) var cableDisplays: [CableMonitor] = []
     @Published private(set) var cableDisplay: CableMonitor?
     @Published private(set) var cableValues: CableValues?
     @Published private(set) var cableBusy = false
     @Published private(set) var cableModeBusy = false
+    private let cableHDRController = DisplayHDRController()
+    @Published private(set) var cableHDR = SystemHDRState.unsupported
+    @Published private(set) var cableHDRTarget: Bool?
     private var readTask: Task<Void, Never>?
     private var cableGeneration = 0
     @Published private(set) var cableTargets: [CableParameter: Int] = [:]
@@ -108,10 +113,11 @@ final class ConnectionCoordinator: ObservableObject {
     }
 
     func adjustCable(_ key: CableParameter, direction: Int, media: Bool = false) {
-        guard key == .brightness || key == .contrast, let value = cableValue(key), wiredControlAvailable else { return }
-        let target = media
+        guard key == .brightness || key == .contrast, let value = cableValue(key),
+              let scale = cableValues?.readings[key], wiredControlAvailable else { return }
+        let target = media && scale.maximum >= 16
             ? MediaKeyLevels.target(current: value, direction: direction, range: 1...100)
-            : min(100, max(0, value + (direction > 0 ? 5 : -5)))
+            : scale.shortcut(from: value, direction: direction)
         setCable(key, target: target, hud: true)
     }
 
@@ -120,6 +126,9 @@ final class ConnectionCoordinator: ObservableObject {
     func setCable(_ key: CableParameter, target: Int, hud: Bool = false) {
         guard wiredControlAvailable, !cableModeBusy, let monitor = cableDisplay, key != .preset,
               cableValues?.allows(key, target: target) == true, target != cableValue(key) else { return }
+        guard let current = cableValues?.readings[key], let level = current.at(target) else { return }
+        let target = level.percent
+        guard target != cableValue(key) else { return }
         cableError = nil
         cableTargets[key] = target
         if hud {
@@ -145,12 +154,14 @@ final class ConnectionCoordinator: ObservableObject {
             while !Task.isCancelled, self.wiredControlAvailable, self.cableDisplay == monitor,
                   let parameter = (self.cableTargets.keys.first { $0 != last } ?? self.cableTargets.keys.first),
                   let wanted = self.cableTargets[parameter],
-                  let current = self.cableValues?[parameter] {
+                  let current = self.cableValues?.readings[parameter] {
                 last = parameter
-                let actual = await CableReader.shared.change(parameter, to: wanted, expected: current, on: monitor)
+                let reading = await CableReader.shared.change(parameter, to: wanted, expected: current,
+                                                               preset: self.cableValues?.color, on: monitor)
+                let actual = reading?.percent
                 guard !Task.isCancelled, generation == self.cableGeneration,
                       self.wiredControlAvailable, self.cableDisplay == monitor else { return }
-                self.cableValues?[parameter] = actual
+                self.cableValues?.readings[parameter] = reading
                 if actual != nil { self.cableValues?.measuredAt = Date() }
                 if actual != wanted {
                     if actual == nil { needsRefresh = true }
@@ -171,12 +182,12 @@ final class ConnectionCoordinator: ObservableObject {
     // Changing a preset may change all three gain levels. Keep discrete changes
     // separate from coalesced sliders and refresh every reading before editing again.
     func setCableColor(_ target: CableColor) {
-        guard let current = cableValues?.color, current != target,
+        guard let current = cableValues?.readings[.preset], current.raw != target.rawValue,
               cableValues?.allows(.preset, target: target.rawValue) == true else { return }
         changeCableMode { monitor in
             let actual = await CableReader.shared.change(.preset, to: target.rawValue,
-                                                         expected: current.rawValue, on: monitor)
-            return actual == target.rawValue ? nil : "显示器未确认色温更改，请核对屏幕菜单。"
+                                                         expected: current, on: monitor)
+            return actual?.raw == target.rawValue ? nil : "显示器未确认色温更改，请核对屏幕菜单。"
         }
     }
 
@@ -192,18 +203,53 @@ final class ConnectionCoordinator: ObservableObject {
         }
     }
 
-    private func changeCableMode(_ action: @escaping @Sendable (CableMonitor) async -> String?) {
+    // System HDR belongs to the selected CG display. Never send a monitor picture-mode command.
+    func setCableHDR(_ enabled: Bool, on display: CableMonitor) {
+        guard cableDisplay == display, cableHDR.isSupported, cableHDR.isEnabled != enabled else { return }
+        changeCableMode { [weak self] monitor in
+            guard let self, !Task.isCancelled, self.wiredControlAvailable, display == monitor,
+                  self.cableDisplay == monitor, CableMonitor.online().contains(monitor) else {
+                return "显示器连接已变化，请重新选择显示器。"
+            }
+            let controller = self.cableHDRController
+            self.cableHDRTarget = enabled
+            guard controller.setEnabled(enabled, for: monitor.displayID) else {
+                return "macOS 未接受 HDR 切换，请在系统显示器设置中检查。"
+            }
+            // A successful setter call only starts link renegotiation. Verify the same display.
+            for delay in [900, 600, 900, 1000] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, self.cableDisplay == monitor else { return nil }
+                guard CableMonitor.online().contains(monitor) else { continue }
+                let actual = controller.queryState(for: monitor.displayID)
+                if actual.isSupported, actual.isEnabled == enabled {
+                    self.cableHDR = actual
+                    return nil
+                }
+            }
+            return "未能确认 HDR 状态，请在系统显示器设置中检查。"
+        }
+    }
+
+    private func refreshCableHDR(_ monitor: CableMonitor) {
+        let current = cableHDRController.queryState(for: monitor.displayID)
+        if current != cableHDR { cableHDR = current }
+    }
+
+    private func changeCableMode(_ action: @escaping @MainActor @Sendable (CableMonitor) async -> String?) {
         guard wiredControlAvailable, let monitor = cableDisplay, !cableBusy, !cableModeBusy,
               cableTargets.isEmpty, cableWriter == nil else { return }
         let generation = cableGeneration
         cableModeBusy = true
         cableError = nil
         cableWriter = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             let error = await action(monitor)
             guard let self, !Task.isCancelled, self.cableGeneration == generation else { return }
             defer {
                 if self.cableGeneration == generation {
                     self.cableWriter = nil
+                    self.cableHDRTarget = nil
                     self.cableModeBusy = false
                 }
             }
@@ -211,12 +257,14 @@ final class ConnectionCoordinator: ObservableObject {
             let values = await CableReader.shared.measure(monitor)
             guard !Task.isCancelled, self.cableGeneration == generation,
                   self.wiredControlAvailable, self.cableDisplay == monitor else { return }
+            self.refreshCableHDR(monitor)
             self.cableValues = values
             self.cableError = error
         }
     }
 
     private func cancelCableWrites() {
+        cableHDRTarget = nil
         cableModeBusy = false
         cableWriter?.cancel()
         cableWriter = nil
@@ -227,12 +275,13 @@ final class ConnectionCoordinator: ObservableObject {
 
     func readCableValues(force: Bool = false, clearError: Bool = true) {
         guard let display = cableDisplay, wiredControlAvailable, !cableBusy, !cableModeBusy, cableTargets.isEmpty else { return }
+        refreshCableHDR(display)
         if force && clearError { cableError = nil }
         if !force, let previous = cableValues, Date().timeIntervalSince(previous.measuredAt) < 3 { return }
         let generation = cableGeneration
         cableBusy = true
         readTask = Task { [weak self] in
-            let values = await CableReader.shared.measure(display)
+            let values = await CableReader.shared.measure(display, refreshOptions: force)
             guard let self, !Task.isCancelled, self.cableGeneration == generation else { return }
             self.cableBusy = false
             guard !self.isConnected, self.cableDisplay == display else { return }
@@ -240,14 +289,27 @@ final class ConnectionCoordinator: ObservableObject {
         }
     }
 
-    private func updateCableDisplay(_ result: MonitorEDIDReadResult) {
-        let current = CableMonitor.attached(result)
+    func selectCableDisplay(_ monitor: CableMonitor) {
+        guard wiredControlAvailable, !cableModeBusy, cableTargets.isEmpty,
+              cableDisplays.contains(monitor), CableMonitor.online().contains(monitor) else { return }
+        updateCableDisplay(monitor)
+    }
+
+    private func refreshCableDisplays() {
+        guard cableDiscoveryEnabled else { return }
+        let candidates = CableMonitor.online()
+        if cableDisplays != candidates { cableDisplays = candidates }
+        updateCableDisplay(CableMonitor.choose(candidates, keeping: cableDisplay, main: CGMainDisplayID()))
+    }
+
+    private func updateCableDisplay(_ current: CableMonitor?) {
         if current != cableDisplay {
             cableGeneration &+= 1
             cancelCableWrites()
             readTask?.cancel()
             cableBusy = false
             cableValues = nil
+            cableHDR = .unsupported
             cableDisplay = current
         }
         readCableValues()
@@ -297,6 +359,7 @@ final class ConnectionCoordinator: ObservableObject {
         self.uninstallHandler = uninstallHandler ?? { host, package in
             activeProvisioner.uninstallAgent(host: host, package: package)
         }
+        self.cableDiscoveryEnabled = edidReader == nil && NSClassFromString("XCTestCase") == nil
         self.edidReader = edidReader ?? { MonitorEDIDReader.readCurrentMonitor() }
         self.bundledVersionProvider = bundledVersionProvider ?? {
             AdbProvisioner.bundledAgentVersionCode()
@@ -1046,7 +1109,7 @@ final class ConnectionCoordinator: ObservableObject {
     func refreshAttachmentState() {
         let result = edidReader()
         lastEDIDResult = result
-        updateCableDisplay(result)
+        refreshCableDisplays()
         let attached: Bool
         if case .available = result { attached = true } else { attached = false }
         guard attached != isMonitorAttachedToMac else { return }

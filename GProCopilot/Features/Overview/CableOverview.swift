@@ -30,34 +30,50 @@ struct CableOverview: View {
                         metric("分辨率", monitor.resolution ?? "—")
                         Divider().frame(height: 30)
                         metric("刷新率", monitor.refreshRate ?? "—")
-                        Divider().frame(height: 30)
-                        metric("输入源", values?.input?.shortTitle ?? "—")
+                        if let input = values?.input {
+                            Divider().frame(height: 30)
+                            metric("输入源", input.shortTitle)
+                        }
                     }
                 }
             }
-            CablePanel {
-                VStack(alignment: .leading, spacing: compact ? 13 : 19) {
-                    CableHeading(title: "快速调节") {
-                        Button { showKeys.toggle() } label: {
-                            Label("快捷键", systemImage: "keyboard")
+            if let values, !values.quick.isEmpty {
+                CablePanel {
+                    VStack(alignment: .leading, spacing: compact ? 13 : 19) {
+                        CableHeading(title: "快速调节") {
+                            if values.brightness != nil || values.contrast != nil {
+                                Button { showKeys.toggle() } label: {
+                                    Label("快捷键", systemImage: "keyboard")
+                                }
+                                .appButton()
+                                .popover(isPresented: $showKeys, arrowEdge: .bottom) { shortcuts }
+                            }
                         }
-                        .appButton()
-                        .popover(isPresented: $showKeys, arrowEdge: .bottom) { shortcuts }
+                        ForEach(values.quick, id: \.self) { key in
+                            CableAdjustment(key: key)
+                        }
                     }
-                    CableAdjustment(key: .brightness)
-                    CableAdjustment(key: .contrast)
-                    CableAdjustment(key: .volume)
                 }
             }
             HStack(spacing: compact ? 12 : 18) {
-                destination(.picture, title: "显示设置",
-                            value: values?.color.map { $0.title + "色温" } ?? "色温与输入源",
-                            icon: "display", tint: .blue)
+                if values?.hasDisplayControls == true || state.connection.cableHDR.isSupported {
+                    destination(.picture, title: "显示设置",
+                                value: displaySummary,
+                                icon: "display", tint: .blue)
+                }
                 destination(.audio, title: "Mac 声音输出", value: output ?? "查看声音设置",
                             icon: "speaker.wave.2.fill", tint: .teal)
             }
         }
         .trackCableOutput($output)
+    }
+
+    private var displaySummary: String {
+        let hdr = state.connection.cableHDR
+        var items = [String]()
+        if let preset = values?.color { items.append(preset.title + "色温") }
+        if hdr.isSupported { items.append(hdr.isEnabled ? "HDR 已开启" : "HDR 已关闭") }
+        return items.isEmpty ? monitor.mode : items.joined(separator: " · ")
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
@@ -105,10 +121,10 @@ struct CableOverview: View {
             if !state.cableKeysEnabled {
                 Text("快捷键已关闭，可在设置中开启。")
             } else {
-                shortcut("亮度", ["↑", "↓"])
-                shortcut("对比度", ["←", "→"])
+                if values?.brightness != nil { shortcut("亮度", ["↑", "↓"]) }
+                if values?.contrast != nil { shortcut("对比度", ["←", "→"]) }
                 if state.input.unavailableCableKeys.isEmpty {
-                    Text("每次调节 5%。").foregroundStyle(.secondary)
+                    Text("每次调节约 5%。").foregroundStyle(.secondary)
                 } else {
                     Text("部分按键已被占用，请在设置中查看。").foregroundStyle(.orange)
                 }
